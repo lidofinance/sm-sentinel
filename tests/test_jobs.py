@@ -10,9 +10,7 @@ from hexbytes import HexBytes
 from sentinel.app.storage import BotStorage
 from sentinel.app.secrets import SecretBundle
 from sentinel.config import Config
-from sentinel.jobs import JobContext, ALERT_INTERVAL_MINUTES, latest_scheduled_for
-from sentinel.modules.community.texts import CommunityTexts
-from sentinel.modules.community.texts import NO_NEW_BLOCKS_ADMIN_ALERT
+from sentinel.jobs import JobContext, latest_scheduled_for
 from sentinel.models import Event
 from sentinel.services.digest import DigestGroups
 
@@ -22,33 +20,9 @@ TEST_CONFIG = cast(Config, SimpleNamespace(deposit_digest_time=DIGEST_TIME))
 DIGEST_NAMES = frozenset({DigestGroups.DEPOSITED_SIGNING_KEYS})
 
 
-class StubBot:
-    def __init__(self):
-        self.sent_messages: list[tuple[int, str]] = []
-
-    async def send_message(self, chat_id: int, text: str) -> None:
-        self.sent_messages.append((chat_id, text))
-
-
-def _make_context(admin_ids: set[int], block: int, bot: StubBot) -> SimpleNamespace:
-    bot_storage = BotStorage({"block": block})
-    runtime = SimpleNamespace(
-        config=SimpleNamespace(admin_ids=admin_ids),
-        module_adapter=SimpleNamespace(texts=CommunityTexts),
-    )
-    return SimpleNamespace(bot_storage=bot_storage, runtime=runtime, bot=bot)
-
-
-def _make_subscription(chain_head: int = 0) -> SimpleNamespace:
-    sub = SimpleNamespace()
-    sub.get_block_number = AsyncMock(return_value=chain_head)
-    return sub
-
-
 def test_job_context_rejects_registered_digest_without_job():
     with pytest.raises(RuntimeError, match="Digest jobs do not match registered digests"):
         JobContext(
-            _make_subscription().get_block_number,
             config=TEST_CONFIG,
             digest_names=frozenset({*DIGEST_NAMES, "unscheduled_digest"}),
         )
@@ -65,7 +39,6 @@ async def test_scheduled_jobs_have_distinct_names(tmp_path: Path):
         ),
     )
     job_context = JobContext(
-        _make_subscription().get_block_number,
         config=TEST_CONFIG,
         digest_names=DIGEST_NAMES,
         secret_bundle=SecretBundle(tmp_path / "secrets.env", 1),
@@ -75,9 +48,7 @@ async def test_scheduled_jobs_have_distinct_names(tmp_path: Path):
     await job_context.schedule(app)
 
     assert [call.kwargs["name"] for call in app.job_queue.run_repeating.call_args_list] == [
-        "block_processing_check",
-        "chain_head_poll",
-        "secret_rotation_check",
+        "secret_rotation_check"
     ]
     app.job_queue.run_daily.assert_called_once()
     assert app.job_queue.run_daily.call_args.kwargs == {
@@ -106,7 +77,6 @@ async def test_scheduled_jobs_skip_recovery_for_completed_boundary():
         ),
     )
     job_context = JobContext(
-        _make_subscription().get_block_number,
         config=TEST_CONFIG,
         digest_names=DIGEST_NAMES,
         now=lambda: NOW,
@@ -141,7 +111,6 @@ async def test_scheduled_jobs_recover_pending_digest_without_completion_marker()
         ),
     )
     job_context = JobContext(
-        _make_subscription().get_block_number,
         config=TEST_CONFIG,
         digest_names=DIGEST_NAMES,
         now=lambda: NOW,
@@ -172,7 +141,6 @@ async def test_scheduled_jobs_recover_missed_boundary():
         ),
     )
     job_context = JobContext(
-        _make_subscription().get_block_number,
         config=TEST_CONFIG,
         digest_names=DIGEST_NAMES,
         now=lambda: NOW,
@@ -194,7 +162,6 @@ async def test_deposit_digest_job_flushes_through_processed_block():
         runtime=SimpleNamespace(module_supervisor=supervisor),
     )
     job_context = JobContext(
-        _make_subscription(123).get_block_number,
         config=TEST_CONFIG,
         digest_names=DIGEST_NAMES,
         now=lambda: NOW,
@@ -232,7 +199,6 @@ async def test_secret_rotation_job_stops_subscription_on_new_version(tmp_path: P
         runtime=SimpleNamespace(module_supervisor=supervisor),
     )
     job_context = JobContext(
-        _make_subscription().get_block_number,
         config=TEST_CONFIG,
         digest_names=DIGEST_NAMES,
         secret_bundle=SecretBundle(secrets, 1),
@@ -254,7 +220,6 @@ async def test_secret_rotation_job_ignores_loaded_version(tmp_path: Path):
     )
     context = SimpleNamespace(runtime=SimpleNamespace(module_supervisor=supervisor))
     job_context = JobContext(
-        _make_subscription().get_block_number,
         config=TEST_CONFIG,
         digest_names=DIGEST_NAMES,
         secret_bundle=SecretBundle(secrets, 1),
@@ -263,129 +228,3 @@ async def test_secret_rotation_job_ignores_loaded_version(tmp_path: Path):
     assert await job_context._check_secret_rotation(context) is True
     supervisor.request_shutdown.assert_not_called()
     supervisor.raw_subscription.stop.assert_not_awaited()
-
-
-@pytest.mark.asyncio
-async def test_no_alert_when_chain_head_not_polled():
-    bot = StubBot()
-    context = _make_context({1}, block=100, bot=bot)
-    job_context = JobContext(
-        _make_subscription().get_block_number,
-        config=TEST_CONFIG,
-        digest_names=DIGEST_NAMES,
-    )
-
-    # chain_head is 0 (not yet polled) -> no alert
-    await job_context.callback_block_processing_check(context)
-    assert not bot.sent_messages
-
-
-@pytest.mark.asyncio
-async def test_no_alert_on_first_check_after_poll():
-    bot = StubBot()
-    chain_head = 1000
-    context = _make_context({1}, block=0, bot=bot)
-
-    sub = _make_subscription(chain_head)
-    job_context = JobContext(
-        sub.get_block_number,
-        config=TEST_CONFIG,
-        digest_names=DIGEST_NAMES,
-    )
-    job_context._chain_head = chain_head
-
-    await job_context.callback_block_processing_check(context)
-    assert job_context._last_checked_chain_head == chain_head
-    assert not bot.sent_messages
-
-
-@pytest.mark.asyncio
-async def test_alert_when_chain_head_does_not_advance():
-    admin_ids = {1, 99}
-    bot = StubBot()
-    chain_head = 1000
-    context = _make_context(admin_ids, block=0, bot=bot)
-
-    sub = _make_subscription(chain_head)
-    job_context = JobContext(
-        sub.get_block_number,
-        config=TEST_CONFIG,
-        digest_names=DIGEST_NAMES,
-    )
-    job_context._last_checked_chain_head = chain_head
-    job_context._chain_head = chain_head
-
-    await job_context.callback_block_processing_check(context)
-    expected_message = NO_NEW_BLOCKS_ADMIN_ALERT.format(
-        minutes=ALERT_INTERVAL_MINUTES,
-        block=chain_head,
-    )
-    assert sorted(bot.sent_messages) == sorted((aid, expected_message) for aid in admin_ids)
-
-
-@pytest.mark.asyncio
-async def test_alert_only_once_until_chain_head_advances():
-    admin_ids = {1}
-    bot = StubBot()
-    chain_head = 1000
-    context = _make_context(admin_ids, block=0, bot=bot)
-
-    sub = _make_subscription(chain_head)
-    job_context = JobContext(
-        sub.get_block_number,
-        config=TEST_CONFIG,
-        digest_names=DIGEST_NAMES,
-    )
-    job_context._last_checked_chain_head = chain_head
-    job_context._chain_head = chain_head
-
-    # First check -> alert
-    await job_context.callback_block_processing_check(context)
-    assert len(bot.sent_messages) == 1
-
-    # Second check, still no progress -> no additional alert
-    job_context._chain_head = chain_head
-    await job_context.callback_block_processing_check(context)
-    assert len(bot.sent_messages) == 1
-
-    # Chain head advances -> reset
-    job_context._chain_head = chain_head + 10
-    await job_context.callback_block_processing_check(context)
-    assert len(bot.sent_messages) == 1
-    assert not job_context._alerted
-
-    # Stalls again -> new alert
-    await job_context.callback_block_processing_check(context)
-    assert len(bot.sent_messages) == 2
-
-
-@pytest.mark.asyncio
-async def test_poll_chain_head():
-    sub = _make_subscription(999_999)
-    job_context = JobContext(
-        sub.get_block_number,
-        config=TEST_CONFIG,
-        digest_names=DIGEST_NAMES,
-    )
-    context = _make_context({1}, block=100, bot=StubBot())
-
-    await job_context._poll_chain_head(context)
-    assert job_context._chain_head == 999_999
-    assert context.bot_storage.block.value == 100
-    sub.get_block_number.assert_awaited_once()
-
-
-@pytest.mark.asyncio
-async def test_poll_chain_head_failure_does_not_crash():
-    sub = _make_subscription()
-    sub.get_block_number = AsyncMock(side_effect=Exception("connection lost"))
-    job_context = JobContext(
-        sub.get_block_number,
-        config=TEST_CONFIG,
-        digest_names=DIGEST_NAMES,
-    )
-    job_context._chain_head = 42
-
-    await job_context._poll_chain_head(None)
-    # chain_head should remain unchanged after failure
-    assert job_context._chain_head == 42

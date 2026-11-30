@@ -16,13 +16,13 @@ async def test_job_middleware_records_success_and_last_success():
     middleware = JobMetricsMiddleware(JobMetrics(registry))
     callback = AsyncMock(return_value=None)
 
-    await middleware.wrap("chain_head_poll", callback)(object())
+    await middleware.wrap("deposit_digest", callback)(object())
 
     assert (
         _value(
             registry,
             "sentinel_jobs_runs_total",
-            {"job": "chain_head_poll", "outcome": "success"},
+            {"job": "deposit_digest", "outcome": "success"},
         )
         == 1
     )
@@ -30,7 +30,7 @@ async def test_job_middleware_records_success_and_last_success():
         _value(
             registry,
             "sentinel_jobs_last_success_timestamp_seconds",
-            {"job": "chain_head_poll"},
+            {"job": "deposit_digest"},
         )
         is not None
     )
@@ -41,14 +41,14 @@ async def test_job_middleware_records_recoverable_false_result_as_error():
     registry = CollectorRegistry()
     middleware = JobMetricsMiddleware(JobMetrics(registry))
 
-    result = await middleware.wrap("chain_head_poll", AsyncMock(return_value=False))(object())
+    result = await middleware.wrap("secret_rotation_check", AsyncMock(return_value=False))(object())
 
     assert result is False
     assert (
         _value(
             registry,
             "sentinel_jobs_runs_total",
-            {"job": "chain_head_poll", "outcome": "error"},
+            {"job": "secret_rotation_check", "outcome": "error"},
         )
         == 1
     )

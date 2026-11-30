@@ -227,7 +227,6 @@ async def create_runtime() -> BotRuntime:
             lambda: module_supervisor.event_messages,
         )
         job_context = JobContext(
-            module_supervisor.get_block_number,
             config=cfg,
             digest_names=module_supervisor.digest_names,
             secret_bundle=secret_bundle,
