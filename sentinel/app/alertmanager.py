@@ -12,7 +12,11 @@ from http import HTTPStatus
 from aiohttp import hdrs, web
 from sqlalchemy.exc import SQLAlchemyError
 
-from sentinel.alertmanager import InvalidAlertmanagerWebhook, parse_alertmanager_webhook
+from sentinel.alertmanager import (
+    InvalidAlertmanagerWebhook,
+    OperatorAlert,
+    parse_alertmanager_webhook,
+)
 from sentinel.alertmanager_auth import AlertmanagerAuthenticator, AlertmanagerSource
 from sentinel.app.alertmanager_storage import AlertmanagerOutboxFull
 from sentinel.metrics.alertmanager import AlertmanagerMetrics
@@ -187,7 +191,7 @@ class AlertmanagerWebhookServer:
             return web.json_response(
                 {"error": "Delivery queue is unavailable"}, status=HTTPStatus.SERVICE_UNAVAILABLE
             )
-        _log_submission(source_id, len(alerts), submission)
+        _log_submission(source_id, alerts, submission)
         self._metrics.batches.labels(
             source_id=source_id, outcome="accepted" if submission.accepted else "duplicate"
         ).inc()
@@ -197,10 +201,14 @@ class AlertmanagerWebhookServer:
         )
 
 
-def _log_submission(source_id: str, alert_count: int, submission: AlertmanagerSubmission) -> None:
+def _log_submission(
+    source_id: str, alerts: tuple[OperatorAlert, ...], submission: AlertmanagerSubmission
+) -> None:
+    alert_count = len(alerts)
     context = {
         "source_id": source_id,
         "alert_count": alert_count,
+        "node_operator_ids": sorted({alert.node_operator_id for alert in alerts}, key=int),
         "accepted": submission.accepted,
         "queued_messages": submission.queued_messages,
     }
