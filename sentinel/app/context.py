@@ -8,7 +8,7 @@ from typing import Any, TYPE_CHECKING
 from telegram.ext import ContextTypes
 
 from sentinel.app.application import SentinelApplication
-from sentinel.app.storage import BotStorage, ChatStorage
+from sentinel.app.storage import BotStorage, BotStorageCache, ChatStorage
 
 if TYPE_CHECKING:
     from sentinel.app.runtime import BotRuntime
@@ -20,7 +20,7 @@ class BotContext(ContextTypes.DEFAULT_TYPE):
     def __init__(self, *args: Any, **kwargs: Any) -> None:
         super().__init__(*args, **kwargs)
         self._runtime: BotRuntime | None = None
-        self._bot_storage: BotStorage | None = None
+        self._bot_storage_cache = BotStorageCache()
         self._chat_storage_cache: dict[int, ChatStorage] = {}
 
     @property
@@ -33,10 +33,7 @@ class BotContext(ContextTypes.DEFAULT_TYPE):
 
     @property
     def bot_storage(self) -> BotStorage:
-        if self._bot_storage is None:
-            raw_bot_data: MutableMapping[str, Any] = self.bot_data
-            self._bot_storage = BotStorage(raw_bot_data)
-        return self._bot_storage
+        return self._bot_storage_cache.get(self.bot_data)
 
     def chat_storage(
         self,

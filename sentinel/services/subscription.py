@@ -177,8 +177,8 @@ class ModuleRuntimeSupervisor:
     def digest_names(self) -> frozenset[str]:
         return frozenset(self.module_runtime.digests)
 
-    def ensure_state_containers(self) -> None:
-        self._storage()
+    def ensure_state_containers(self) -> "BotStorage":
+        return self._storage()
 
     def setup_signal_handlers(self, loop: "AbstractEventLoop") -> None:
         self._signal_loop = loop
