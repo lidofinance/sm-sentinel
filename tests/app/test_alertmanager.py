@@ -2,6 +2,7 @@ from http import HTTPStatus
 
 import asyncio
 import copy
+import json
 from contextlib import suppress
 from sqlalchemy import text
 from sqlalchemy.exc import OperationalError
@@ -19,6 +20,7 @@ from sentinel.app.alertmanager import MAX_WEBHOOK_BYTES, AlertmanagerWebhookServ
 from sentinel.alertmanager_auth import AlertmanagerSource
 from sentinel.app.storage import BotStorage
 from sentinel.app.health import HealthState
+from sentinel.app.logging import JsonFormatter
 from sentinel.services.alertmanager import AlertmanagerDeliveryService
 
 KEY_EVM = "a" * 43
@@ -435,11 +437,15 @@ def worker_logs(caplog):
 
 async def test_logs_distinguish_unfollowed_queued_duplicate_and_sent(receiver, payload, caplog):
     unfollowed = copy.deepcopy(payload)
-    unfollowed["alerts"][0]["labels"]["node_operator_id"] = "5555"
+    unfollowed["alerts"] = []
+    for operator_id in ("477", "70", "477"):
+        alert = copy.deepcopy(payload["alerts"][0])
+        alert["labels"]["node_operator_id"] = operator_id
+        unfollowed["alerts"].append(alert)
     with caplog.at_level("INFO", logger="sentinel"):
         response = await receiver.client.post("/webhooks/alertmanager", json=unfollowed)
         assert response.status == HTTPStatus.ACCEPTED
-        assert (await response.json()) == {"accepted": True, "alerts": 1}
+        assert (await response.json()) == {"accepted": True, "alerts": 3}
         for _ in range(2):
             response = await receiver.client.post("/webhooks/alertmanager", json=payload)
             assert response.status == HTTPStatus.ACCEPTED
@@ -452,11 +458,17 @@ async def test_logs_distinguish_unfollowed_queued_duplicate_and_sent(receiver, p
     # The delivery worker logs concurrently with the webhook handler.
     webhooks = [record for record in caplog.records if record.name == "sentinel.app.alertmanager"]
     assert [record.getMessage() for record in webhooks] == [
-        "Alertmanager webhook from evm accepted: 1 alerts; no eligible chats, nothing queued",
+        "Alertmanager webhook from evm accepted: 3 alerts; no eligible chats, nothing queued",
         "Alertmanager webhook from evm accepted: 1 alerts; Messages queued: 2",
         "Alertmanager webhook from evm is a duplicate; nothing queued",
     ]
     assert [record.queued_messages for record in webhooks] == [0, 2, 0]
+    formatter = JsonFormatter()
+    assert [json.loads(formatter.format(record))["node_operator_ids"] for record in webhooks] == [
+        ["70", "477"],
+        ["42"],
+        ["42"],
+    ]
     assert [record.getMessage() for record in sent] == [
         "Alertmanager notification sent to chat 100 for node operator 42; source: evm",
         "Alertmanager notification sent to chat 300 for node operator 42; source: evm",

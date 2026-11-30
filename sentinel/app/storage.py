@@ -643,6 +643,21 @@ class BotStorage:
         self.node_operator_chats.migrate_chat_id(old_chat_id, new_chat_id)
 
 
+class BotStorageCache:
+    """Reuse the wrapper only while PTB keeps the same bot_data mapping."""
+
+    def __init__(self) -> None:
+        self._entry: tuple[MutableMapping[str, Any], BotStorage] | None = None
+
+    def get(self, bot_data: MutableMapping[str, Any]) -> BotStorage:
+        entry = self._entry
+        if entry is not None and entry[0] is bot_data:
+            return entry[1]
+        storage = BotStorage(bot_data)
+        self._entry = (bot_data, storage)
+        return storage
+
+
 class NodeOperatorSubscriptions:
     """Helper around per-chat node operator subscriptions."""
 
