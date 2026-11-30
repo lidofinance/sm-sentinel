@@ -1,4 +1,5 @@
 import asyncio
+from dataclasses import replace
 from datetime import UTC, time
 from types import SimpleNamespace
 from typing import cast
@@ -15,7 +16,7 @@ from sentinel.app.telegram_adapters import (
 from sentinel.chain import SharedChainConnection
 from sentinel.config import Config, ExplorerLinks, clear_config, set_config
 from sentinel.app.storage import BotStorage
-from sentinel.app.storage_migrations import migrate_legacy_storage
+from sentinel.app.storage_migrations import migrate_top_up_allocation_windows
 from sentinel.models import Block, Event, EventHandler, EventNotification
 from sentinel.modules.base import EventSource
 from sentinel.notifications import NotificationPlan
@@ -26,6 +27,8 @@ from sentinel.rpc_provider import (
     RpcSubscriptionReconnectRequired,
 )
 from sentinel.modules.aggregation import (
+    TOP_UP_ALLOCATION_DISABLED,
+    TOP_UP_ALLOCATION_ENABLED,
     AggregationGroup,
     AggregationGroups,
     AggregationKey,
@@ -34,6 +37,7 @@ from sentinel.modules.aggregation import (
     GlobalEventAggregator,
     NodeOperatorEventAggregator,
     OperatorGroupChangeAggregator,
+    TopUpAllocationAggregator,
 )
 from sentinel.services.aggregation import AggregationCoordinator
 from sentinel.services.digest import Digest, DigestGroups, build_digests
@@ -1502,42 +1506,50 @@ async def test_pending_aggregation_window_resumes_from_persisted_state():
     assert emitted.source_events == (first_event, second_event)
 
 
-def test_legacy_deposit_windows_are_migrated_to_digest_store():
-    first_event = _make_signing_keys_event(
-        event_name=DEPOSIT_EVENT,
-        count=1,
-        block=100,
-        log_index=1,
-    )
-    second_event = _make_signing_keys_event(
-        event_name=DEPOSIT_EVENT,
-        node_operator_id=2,
-        count=4,
-        block=101,
-        tx="0xfeedbeef",
-        log_index=2,
-    )
-    bot_data = {
-        "aggregation_windows": {
-            "first": {
-                "group": "deposited_signing_key_counts",
-                "events": [first_event.to_dict()],
-            },
-            "second": {
-                "group": "deposited_signing_key_counts",
-                "events": [second_event.to_dict()],
-            },
-        }
-    }
+async def test_legacy_top_up_windows_are_merged_before_resuming():
+    enabled = replace(_make_event(123), event=TOP_UP_ALLOCATION_ENABLED)
+    disabled = replace(enabled, event=TOP_UP_ALLOCATION_DISABLED, log_index=1)
+    another_operator = replace(enabled, args={"nodeOperatorId": 2}, log_index=2)
+    future = replace(enabled, block=124, tx=HexBytes("0xfeedbeef"))
 
-    migrate_legacy_storage(bot_data)
+    bot_data = {"block": 123}
+    store = BotStorage(bot_data).aggregation_windows
+    aggregator = TopUpAllocationAggregator()
+    for event, group in (
+        (enabled, "top_up_allocations_enabled"),
+        (disabled, "top_up_allocations_disabled"),
+        (future, "top_up_allocations_enabled"),
+    ):
+        legacy = replace(
+            aggregator.window_for(event), group=group, event_names=frozenset({event.event})
+        )
+        store.upsert_pending(legacy.with_event(event))
+    # A previous conversion may already have copied one of the source events.
+    store.upsert_pending(
+        aggregator.window_for(enabled).with_event(enabled).with_event(another_operator)
+    )
+
     storage = BotStorage(bot_data)
+    migrate_top_up_allocation_windows(storage.aggregation_windows)
+    migrate_top_up_allocation_windows(storage.aggregation_windows)
+    windows = {window.start_block: window for window in storage.aggregation_windows.pending()}
+    assert set(windows) == {123, 124}
+    assert set(window.group for window in windows.values()) == {aggregator.group.name}
+    assert windows[123].events == (enabled, another_operator, disabled)
+    assert windows[124].events == (future,)
 
-    assert storage.digests.events(DigestGroups.DEPOSITED_SIGNING_KEYS) == (
-        first_event,
-        second_event,
+    sink = _FakeNotificationSink()
+    coordinator = AggregationCoordinator(
+        storage=lambda: storage, emit_notification=sink.emit, aggregators=(aggregator,)
     )
-    assert storage.aggregation_windows.pending() == []
+    await coordinator.resume_pending()
+
+    notices = [call.args[0] for call in sink.emit.await_args_list]
+    assert {notice.event: notice.source_events for notice in notices} == {
+        TOP_UP_ALLOCATION_DISABLED: (disabled,),
+        TOP_UP_ALLOCATION_ENABLED: (another_operator,),
+    }
+    assert storage.aggregation_windows.pending() == [windows[124]]
 
 
 @pytest.mark.asyncio

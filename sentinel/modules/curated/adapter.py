@@ -308,10 +308,9 @@ class CuratedModuleAdapter(BaseModuleAdapter):
             DistributionReportAggregator,
             GlobalEventAggregator,
             NODE_OPERATOR_EFFECTIVE_WEIGHT_CHANGED,
-            TOP_UP_ALLOCATION_DISABLED,
-            TOP_UP_ALLOCATION_ENABLED,
             AggregationGroups,
             OperatorGroupChangeAggregator,
+            TopUpAllocationAggregator,
             node_operator_aggregators_from_event_handlers,
         )
         from sentinel.modules.curated.events import CURATED_EVENTS_TO_FOLLOW
@@ -328,14 +327,5 @@ class CuratedModuleAdapter(BaseModuleAdapter):
                 group=AggregationGroups.BOND_CURVE_WEIGHT_CHANGES,
                 event_names=frozenset({BOND_CURVE_WEIGHT_SET}),
             ),
-            # finalizeUpgradeV2 emits TopUpAllocationEnabled for every operator with active
-            # keys in one transaction, so each chat gets one summary per block.
-            GlobalEventAggregator(
-                group=AggregationGroups.TOP_UP_ALLOCATIONS_ENABLED,
-                event_names=frozenset({TOP_UP_ALLOCATION_ENABLED}),
-            ),
-            GlobalEventAggregator(
-                group=AggregationGroups.TOP_UP_ALLOCATIONS_DISABLED,
-                event_names=frozenset({TOP_UP_ALLOCATION_DISABLED}),
-            ),
+            TopUpAllocationAggregator(),
         )

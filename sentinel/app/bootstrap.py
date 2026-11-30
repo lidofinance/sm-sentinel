@@ -22,7 +22,7 @@ from sentinel.app.module_adapter import build_module_adapter_from_addresses
 from sentinel.app.runtime import BotRuntime
 from sentinel.app.secrets import load_environment_files
 from sentinel.app.storage import BotStorage, BotStorageCache, RuntimeIdentity, create_persistence
-from sentinel.app.storage_migrations import migrate_legacy_storage
+from sentinel.app.storage_migrations import migrate_top_up_allocation_windows
 from sentinel.app.telegram_adapters import (
     TelegramNotificationHandler,
     TelegramNotificationSink,
@@ -323,11 +323,11 @@ async def _run(runtime: BotRuntime) -> None:
     try:
         await _bind_persistence_runtime(application, runtime.runtime_identity)
         await runtime.database.open()
-        migrate_legacy_storage(application.bot_data)
         await runtime.chat_migrations.recover()
         persisted_block = application.bot_data.get("block")
         # PTB replaces bot_data during initialize(). Bind scrapes to the restored storage.
         storage = module_supervisor.ensure_state_containers()
+        migrate_top_up_allocation_windows(storage.aggregation_windows)
         DEFAULT_METRICS.chain.bind(
             health=runtime.health, processed_block=lambda: storage.block.value
         )
