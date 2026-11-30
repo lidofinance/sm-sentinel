@@ -319,13 +319,13 @@ def deposited_signing_keys_count_changed(entries: list[tuple[str, int, int]]):
 
 
 @register_event_message("GeneralDelayedPenaltyCancelled")
-def general_delayed_penalty_cancelled(remaining):
+def general_delayed_penalty_cancelled(amount):
     return markdown(
         "😮‍💨 ",
         Bold("General delayed penalty cancelled"),
         nl(),
-        "Remaining amount: ",
-        Code(remaining),
+        "Cancelled amount: ",
+        Code(amount),
     )
 
 

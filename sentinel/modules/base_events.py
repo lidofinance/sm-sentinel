@@ -223,12 +223,7 @@ class BaseModule(EventMessageEngineBase):
 
     async def general_delayed_penalty_cancelled(self, event: EventNotification):
         template = self._require_message_template(event.event)
-        remaining_amount = humanize_wei(
-            await self.accounting.functions.getActualLockedBond(event.args["nodeOperatorId"]).call(
-                block_identifier=event.block
-            )
-        )
-        return template(remaining_amount) + await self.notification_footer(event)
+        return template(humanize_wei(event.args["amount"])) + await self.notification_footer(event)
 
     async def general_delayed_penalty_compensated(self, event: EventNotification):
         template = self._require_message_template(event.event)

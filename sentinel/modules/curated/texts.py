@@ -722,13 +722,13 @@ def general_delayed_penalty_settled(amount):
 
 
 @register_event_message("GeneralDelayedPenaltyCancelled")
-def general_delayed_penalty_cancelled(remaining):
+def general_delayed_penalty_cancelled(amount):
     return markdown(
         "😮‍💨 ",
         Bold("General delayed penalty cancelled"),
         nl(),
-        "Remaining amount: ",
-        Code(remaining),
+        "Cancelled amount: ",
+        Code(amount),
     )
 
 

@@ -314,6 +314,48 @@ def test_new_v3_message_templates_render_core_fields():
     assert "New allocated balance: `3 ether`" in key_allocated_balance_changed(7, "3 ether")
 
 
+@pytest.mark.parametrize("module_name", ["community", "curated"])
+async def test_general_delayed_penalty_cancelled_reports_event_amount(module_name):
+    from web3 import AsyncWeb3
+
+    from sentinel.app.contracts import ACCOUNTING_ABI_V3
+    from sentinel.models import Event
+    from sentinel.modules.community.events import CommunityEventMessages
+    from sentinel.modules.curated.events import CuratedEventMessages
+
+    _set_event_config()
+    event = Event(
+        event="GeneralDelayedPenaltyCancelled",
+        args={"nodeOperatorId": 477, "amount": 2 * 10**18},
+        block=123,
+        tx=HexBytes("0xdeadbeef"),
+        address="0x0000000000000000000000000000000000000001",
+        log_index=0,
+        transaction_index=0,
+    )
+    adapter = _FakeCuratedAdapter(
+        contracts=SimpleNamespace(
+            module=object(),
+            accounting=AsyncWeb3().eth.contract(abi=ACCOUNTING_ABI_V3),
+            parameters_registry=object(),
+            meta_registry=_FakeMetaRegistry(),
+        ),
+        notifiable_events={event.event},
+    )
+    event_messages_class = (
+        CommunityEventMessages if module_name == "community" else CuratedEventMessages
+    )
+    plan = await event_messages_class(adapter).get_notification_plan(_notification(event))
+
+    assert isinstance(plan, NotificationPlan)
+    assert _broadcast_operator_ids(plan) == {"477"}
+    message = _broadcast(plan)
+    assert message is not None
+    assert "General delayed penalty cancelled" in message
+    assert "Cancelled amount: `2 ether`" in message
+    assert "https://etherscan.io/tx/0xdeadbeef" in message
+
+
 def test_curated_burn_and_lock_templates_render_eth_asset_amounts():
     from sentinel.modules.curated.texts import (
         bond_burned,
