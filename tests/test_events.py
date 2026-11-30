@@ -2573,3 +2573,41 @@ async def test_total_signing_keys_count_changed_handler_renders_aggregated_event
         "Blocks: [123](https://etherscan.io/block/123) \\.\\.\\. [125](https://etherscan.io/block/125)"
         in message
     )
+
+
+async def test_total_signing_keys_count_changed_skips_net_zero_within_a_block():
+    from dataclasses import replace
+
+    from sentinel.models import Event
+    from sentinel.modules.aggregation import node_operator_aggregators_from_event_handlers
+    from sentinel.modules.community.events import CommunityEventMessages
+
+    _set_event_config()
+    added = Event(
+        event="TotalSigningKeysCountChanged",
+        args={"nodeOperatorId": 42, "totalKeysCount": 3},
+        block=123,
+        tx=HexBytes("0xdeadbeef"),
+        address="0x0000000000000000000000000000000000000000",
+        log_index=0,
+        transaction_index=0,
+    )
+    removed = replace(
+        added,
+        args={"nodeOperatorId": 42, "totalKeysCount": 2},
+        tx=HexBytes("0xfeedbeef"),
+        transaction_index=1,
+    )
+    module = _FakeCuratedModule(0, {42: SimpleNamespace(totalAddedKeys=2)})
+    adapter = _FakeCuratedAdapter(
+        contracts=SimpleNamespace(module=module, accounting=object(), parameters_registry=object()),
+        notifiable_events={added.event},
+    )
+    event_messages = CommunityEventMessages(adapter)
+    [aggregator] = node_operator_aggregators_from_event_handlers(
+        {added.event: event_messages.event_handlers[added.event]}
+    )
+    [notification] = aggregator.aggregate([added, removed])
+
+    assert await event_messages.get_notification_plan(notification) is None
+    assert module.node_operator_call_objects[0].calls == [{"block_identifier": 122}]
