@@ -6,12 +6,14 @@ from collections.abc import Awaitable
 from contextlib import suppress
 from dataclasses import dataclass
 from enum import Enum
+from json import JSONDecodeError
 from typing import Any, Callable, TypeVar, cast
 from urllib.parse import urlsplit
 
 from eth_typing import URI
 from web3 import AsyncWeb3, WebSocketProvider
 from web3.exceptions import (
+    BadResponseFormat,
     BlockNotFound,
     PersistentConnectionError,
     ProviderConnectionError,
@@ -41,7 +43,13 @@ _RPC_TRANSPORT_EXCEPTIONS = (
     WebSocketException,
     OSError,
 )
-_RPC_ENDPOINT_FAILURES = (*_RPC_TRANSPORT_EXCEPTIONS, TooManyRequests, Web3RPCError)
+_RPC_RESPONSE_FORMAT_EXCEPTIONS = (BadResponseFormat, JSONDecodeError)
+_RPC_ENDPOINT_FAILURES = (
+    *_RPC_TRANSPORT_EXCEPTIONS,
+    *_RPC_RESPONSE_FORMAT_EXCEPTIONS,
+    TooManyRequests,
+    Web3RPCError,
+)
 _RPC_SEMANTIC_RESPONSES = (BlockNotFound, TransactionNotFound)
 
 
@@ -83,6 +91,7 @@ class RpcEndpoint:
 class RpcFailureKind(str, Enum):
     TRANSPORT = "transport"
     RPC_REJECTED = "rpc_rejected"
+    INVALID_RESPONSE = "invalid_response"
 
 
 @dataclass(frozen=True, slots=True)
@@ -163,6 +172,8 @@ def _failure_summary(
             error = response.get("error") if isinstance(response, dict) else None
             if isinstance(error, dict) and isinstance(error.get("code"), int):
                 rpc_code = error["code"]
+    elif isinstance(exc, _RPC_RESPONSE_FORMAT_EXCEPTIONS):
+        kind = RpcFailureKind.INVALID_RESPONSE
     else:
         kind = RpcFailureKind.TRANSPORT
     return RpcFailureSummary(
@@ -630,7 +641,7 @@ class FallbackRequestProvider(AsyncJSONBaseProvider, FallbackConnectionBase):
                 await self._invalidate_endpoint(
                     endpoint,
                     generation,
-                    cooldown=False,
+                    cooldown=failure.kind is RpcFailureKind.INVALID_RESPONSE,
                     log_connection_loss=False,
                 )
                 if len(rejected_indices) == len(self.pool.endpoints):
@@ -778,8 +789,7 @@ class FallbackSubscriptionProvider(WebSocketProvider, FallbackConnectionBase):
             return await _invoke_rpc_operation(operation, endpoint)
         except _RpcOperationFailed as exc:
             failure = exc.failure
-            rejected = failure.kind is RpcFailureKind.RPC_REJECTED
-            if rejected:
+            if failure.kind is not RpcFailureKind.TRANSPORT:
                 logger.warning(
                     "%s endpoint %s rejected %s (RPC code %s): %s",
                     self.role,
@@ -825,8 +835,9 @@ class FallbackSubscriptionProvider(WebSocketProvider, FallbackConnectionBase):
     ) -> bool:
         self.observer.endpoint_failed(self.role, endpoint.metric_label, failure.kind.value)
         self.observer.persistent_request_failed(self.role, str(method), failure.kind.value)
-        rejected = failure.kind is RpcFailureKind.RPC_REJECTED
-        return rejected or await self.pool.record_subscription_transport_failure(endpoint)
+        return failure.kind is not RpcFailureKind.TRANSPORT or (
+            await self.pool.record_subscription_transport_failure(endpoint)
+        )
 
     async def _open_endpoint(self, endpoint: RpcEndpoint) -> None:
         self.endpoint_uri = URI(endpoint.uri)
