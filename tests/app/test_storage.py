@@ -6,6 +6,7 @@ import pytest
 from sentinel.app.storage import (
     BlockState,
     BotStorage,
+    BotStorageCache,
     ChatIdSet,
     ChatStorage,
     NodeOperatorChats,
@@ -318,6 +319,20 @@ def test_bot_storage_wrappers_use_underlying_helpers():
         "alpha": {"total": 1, "users": 1, "groups": 0, "channels": 0},
         "beta": {"total": 1, "users": 0, "groups": 1, "channels": 0},
     }
+
+
+def test_bot_storage_cache_rebinds_even_when_replacement_has_equal_contents():
+    cache = BotStorageCache()
+    original = {}
+    first = cache.get(original)
+    assert cache.get(original) is first
+
+    restored = original.copy()
+    current = cache.get(restored)
+    current.block.update(42)
+    assert restored["block"] == 42
+    assert original["block"] == 0
+    assert cache.get(restored) is current
 
 
 def test_bot_storage_migrate_chat_id_updates_chat_sets_and_targets():

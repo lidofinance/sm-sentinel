@@ -1,4 +1,5 @@
 import asyncio
+from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
 import pytest
@@ -15,6 +16,7 @@ from web3.exceptions import (
 from sentinel.app.build_info import application_user_agent
 from sentinel.rpc_provider import (
     DEFAULT_CONNECTION_RETRIES_PER_ENDPOINT,
+    FallbackAsyncWeb3,
     FallbackRequestProvider,
     FallbackSubscriptionProvider,
     RpcChainMismatch,
@@ -208,6 +210,27 @@ async def test_too_many_requests_switches_endpoint_without_transport_retry(monke
     assert await provider.execute_request(operation, method="eth_call") == "ok"
     assert attempted == [0, 1]
     assert operation_calls == 2
+
+
+async def test_invalid_rpc_response_switches_endpoint_and_cools_down_primary(monkeypatch):
+    pool = RpcEndpointPool(("ws://primary.invalid", "ws://fallback.invalid"))
+    provider = _request_provider(pool, role="reads")
+    open_endpoint = AsyncMock()
+    monkeypatch.setattr(provider, "_open_endpoint", open_endpoint)
+    monkeypatch.setattr(provider, "_close_endpoint", AsyncMock())
+    responses = AsyncMock(
+        side_effect=[
+            {"jsonrpc": "2.0", "id": 0, "error": {"message": "gateway error"}},
+            {"jsonrpc": "2.0", "id": 0, "result": "0x2a"},
+        ]
+    )
+    monkeypatch.setattr(provider, "make_request", responses)
+
+    assert await FallbackAsyncWeb3(provider).eth.get_block_number() == 42
+
+    assert [call.args[0] for call in open_endpoint.await_args_list] == list(pool.endpoints)
+    candidates, _ = await pool.candidates()
+    assert candidates == (pool.endpoints[1],)
 
 
 @pytest.mark.asyncio
@@ -565,6 +588,28 @@ async def test_subscription_listener_rpc_rejection_cools_down_endpoint():
     with pytest.raises(RpcSubscriptionReconnectRequired):
         await provider._message_listener()  # noqa: SLF001
 
+    candidates, _ = await pool.candidates()
+    assert candidates == (pool.endpoints[1],)
+
+
+@pytest.mark.parametrize(
+    "frame",
+    [
+        "<html>gateway error</html>",
+        '{"jsonrpc": "2.0", "error": {"message": "gateway error"}}',
+    ],
+    ids=["invalid-json", "invalid-rpc-error"],
+)
+async def test_invalid_subscription_response_marks_endpoint_for_reconnect(monkeypatch, frame):
+    pool = RpcEndpointPool(("ws://primary.invalid", "ws://fallback.invalid"))
+    provider = _provider(pool, role="subscription")
+    provider._listener_endpoint = pool.endpoints[0]  # noqa: SLF001
+    monkeypatch.setattr(provider, "_ws", SimpleNamespace(recv=AsyncMock(return_value=frame)))
+
+    with pytest.raises(RpcSubscriptionReconnectRequired) as raised:
+        await provider._message_listener()  # noqa: SLF001
+
+    assert raised.value.failure.kind is RpcFailureKind.INVALID_RESPONSE
     candidates, _ = await pool.candidates()
     assert candidates == (pool.endpoints[1],)
 

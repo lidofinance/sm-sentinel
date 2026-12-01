@@ -131,8 +131,14 @@ class AlertmanagerDeliveryService:
                 source_id
             )
             deliveries: list[tuple[str, int, str]] = []
+            opted_out: set[tuple[str, int]] = set()
             for alert in alerts:
-                recipients = self._resolve_chats(alert.node_operator_id) - disabled_recipients
+                subscribers = self._resolve_chats(alert.node_operator_id)
+                opted_out.update(
+                    (alert.node_operator_id, chat_id)
+                    for chat_id in subscribers & disabled_recipients
+                )
+                recipients = subscribers - disabled_recipients
                 if not recipients:
                     continue
                 messages = alert.messages(source_id=source_id)
@@ -149,6 +155,8 @@ class AlertmanagerDeliveryService:
                             "splitting; reduce the alert group size or annotation length"
                         )
             await outbox.enqueue_new(source_id, digest, deliveries, now=now)
+        for operator_id, chat_id in sorted(opted_out):
+            _log_source_disabled(source_id, operator_id, chat_id, stage="enqueue")
         self._schedule_metrics_refresh()
         self._wake.set()
         return AlertmanagerSubmission(accepted=True, queued_messages=len(deliveries))
@@ -195,20 +203,28 @@ class AlertmanagerDeliveryService:
                     return False
                 # Recheck Alertmanager preferences and subscriptions for queued notifications.
                 subscribed = delivery.chat_id in self._resolve_chats(delivery.node_operator_id)
-                eligible = subscribed and not await AlertmanagerPreferences(session).is_disabled(
+                source_disabled = subscribed and await AlertmanagerPreferences(session).is_disabled(
                     delivery.chat_id, delivery.source_id
                 )
-            if not eligible:
+            if not subscribed or source_disabled:
                 async with self._database.transaction() as session:
                     await AlertmanagerOutbox(session).complete(delivery)
-                logger.info(
-                    "Alertmanager notification dropped: chat %s is no longer eligible "
-                    "for node operator %s; source: %s",
-                    delivery.chat_id,
-                    delivery.node_operator_id,
-                    delivery.source_id,
-                    extra=_delivery_log_context(delivery),
-                )
+                if source_disabled:
+                    _log_source_disabled(
+                        delivery.source_id,
+                        delivery.node_operator_id,
+                        delivery.chat_id,
+                        stage="delivery",
+                    )
+                else:
+                    logger.info(
+                        "Alertmanager notification dropped: chat %s is no longer eligible "
+                        "for node operator %s; source: %s",
+                        delivery.chat_id,
+                        delivery.node_operator_id,
+                        delivery.source_id,
+                        extra=_delivery_log_context(delivery),
+                    )
                 self._metrics.deliveries.labels(
                     source_id=delivery.source_id, outcome="unsubscribed"
                 ).inc()
@@ -257,6 +273,24 @@ class AlertmanagerDeliveryService:
         self._metrics.deliveries.labels(source_id=delivery.source_id, outcome=outcome).inc()
         self._schedule_metrics_refresh()
         return True
+
+
+def _log_source_disabled(
+    source_id: str, node_operator_id: str, chat_id: int, *, stage: str
+) -> None:
+    logger.info(
+        "Alertmanager notification for node operator %s skipped because chat %s disabled source %s",
+        node_operator_id,
+        chat_id,
+        source_id,
+        extra={
+            "source_id": source_id,
+            "node_operator_id": node_operator_id,
+            "chat_id": chat_id,
+            "reason": "source_disabled",
+            "stage": stage,
+        },
+    )
 
 
 def _delivery_log_context(delivery: PendingAlertDelivery) -> dict[str, object]:

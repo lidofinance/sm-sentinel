@@ -351,24 +351,6 @@ class AggregationWindowStore:
                 return window
         return None
 
-    @classmethod
-    def pop_group_events(
-        cls,
-        bot_data: MutableMapping[str, Any],
-        group: str,
-    ) -> list[Event]:
-        raw_windows = bot_data.get(cls.KEY)
-        if not isinstance(raw_windows, dict):
-            return []
-
-        events: list[Event] = []
-        for key, record in list(raw_windows.items()):
-            if not isinstance(record, dict) or record.get("group") != group:
-                continue
-            raw_windows.pop(key)
-            events.extend(DigestStore.parse_events(record.get("events")))
-        return events
-
     @property
     def _records(self) -> dict[str, dict[str, Any]]:
         return self._bot_data[self.KEY]
@@ -473,9 +455,6 @@ class DigestStore:
 
     def append(self, name: str, event: Event) -> None:
         self.replace(name, (*self.events(name), event))
-
-    def extend(self, name: str, events: Iterable[Event]) -> None:
-        self.replace(name, (*self.events(name), *events))
 
     def discard(self, name: str, events: tuple[Event, ...]) -> None:
         discarded = {event.log_identity for event in events}
@@ -641,6 +620,21 @@ class BotStorage:
         self.groups.migrate_chat_id(old_chat_id, new_chat_id)
         self.channels.migrate_chat_id(old_chat_id, new_chat_id)
         self.node_operator_chats.migrate_chat_id(old_chat_id, new_chat_id)
+
+
+class BotStorageCache:
+    """Reuse the wrapper only while PTB keeps the same bot_data mapping."""
+
+    def __init__(self) -> None:
+        self._entry: tuple[MutableMapping[str, Any], BotStorage] | None = None
+
+    def get(self, bot_data: MutableMapping[str, Any]) -> BotStorage:
+        entry = self._entry
+        if entry is not None and entry[0] is bot_data:
+            return entry[1]
+        storage = BotStorage(bot_data)
+        self._entry = (bot_data, storage)
+        return storage
 
 
 class NodeOperatorSubscriptions:

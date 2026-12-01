@@ -7,7 +7,8 @@ from typing import cast
 from unittest.mock import AsyncMock, MagicMock
 
 import pytest
-from telegram.ext import ApplicationBuilder
+from prometheus_client import CollectorRegistry, generate_latest
+from telegram.ext import ApplicationBuilder, ExtBot, PicklePersistence
 
 from sentinel.alertmanager_auth import AlertmanagerSource
 from sentinel.app.application import SentinelApplication
@@ -21,7 +22,8 @@ from sentinel.app.bootstrap import (
 )
 from sentinel.app.health import HealthState
 from sentinel.app.runtime import BotRuntime
-from sentinel.app.storage import RuntimeIdentity, create_persistence
+from sentinel.app.storage import BotStorage, RuntimeIdentity, create_persistence
+from sentinel.metrics import AppMetrics
 from sentinel.module_types import ModuleType
 from sentinel.services.subscription import ModuleRuntimeSupervisor
 
@@ -185,7 +187,6 @@ async def test_webhook_is_bound_to_validated_rpc_and_discovered_module(
     monkeypatch, tmp_path, fake_contract_addresses, token, module_id
 ):
     from sentinel.app import bootstrap
-    from sentinel.app.storage import BotStorage
 
     monkeypatch.setenv("WEB3_SOCKET_PROVIDERS", "wss://example.invalid/ws")
     monkeypatch.setenv("MODULE_ADDRESS", "0x0000000000000000000000000000000000000001")
@@ -197,7 +198,8 @@ async def test_webhook_is_bound_to_validated_rpc_and_discovered_module(
     monkeypatch.setattr("sentinel.config._CONFIG", None)
     monkeypatch.setattr(bootstrap, "load_environment_files", lambda: None)
     monkeypatch.setattr(bootstrap, "HealthServer", MagicMock())
-    monkeypatch.setattr(bootstrap, "DEFAULT_METRICS", MagicMock())
+    registry = CollectorRegistry()
+    monkeypatch.setattr(bootstrap, "DEFAULT_METRICS", AppMetrics(registry))
     pool = SimpleNamespace(chain_id=560048)
     monkeypatch.setattr(bootstrap, "RpcEndpointPool", MagicMock(return_value=pool))
     provider = SimpleNamespace(
@@ -219,6 +221,7 @@ async def test_webhook_is_bound_to_validated_rpc_and_discovered_module(
 
     runtime = await create_runtime()
     try:
+        assert isinstance(runtime.application.bot, bootstrap.SentinelBot)
         provider.validate_endpoint_chain_ids.assert_awaited_once()
         assert adapter_factory.call_args.args[0] is addresses
         server_factory.assert_called_once()
@@ -234,11 +237,19 @@ async def test_webhook_is_bound_to_validated_rpc_and_discovered_module(
         assert server_factory.call_args.kwargs["service"] is runtime.alertmanager_service
         assert runtime.alertmanager_service is service_factory.return_value
         assert runtime.alertmanager_server is server_factory.return_value
-        storage = BotStorage(runtime.application.bot_data)
-        storage.users.add(100)
-        storage.node_operator_chats.subscribe("42", 100)
-        storage.node_operator_chats.subscribe("7", 200)
-        assert arguments["resolve_chats"]("42") == {100}
+        # A scrape can reach the health server before PTB restores its bot_data.
+        await asyncio.to_thread(generate_latest, registry)
+        assert arguments["resolve_chats"]("477") == set()
+        monkeypatch.setattr(ExtBot, "initialize", AsyncMock())
+        monkeypatch.setattr(
+            PicklePersistence,
+            "get_bot_data",
+            AsyncMock(
+                return_value={"user_ids": {100}, "no_ids_to_chats": {"477": {100}, "7": {200}}}
+            ),
+        )
+        await runtime.application.initialize()
+        assert arguments["resolve_chats"]("477") == {100}
         assert arguments["resolve_chats"]("7") == set()
     finally:
         runtime.heartbeat_task.cancel()
@@ -252,6 +263,8 @@ async def test_webhook_is_bound_to_validated_rpc_and_discovered_module(
 async def test_runtime_supervises_delivery_worker(monkeypatch, worker_fails, enabled, stop_fails):
     from sentinel.app import bootstrap
 
+    registry = CollectorRegistry()
+    monkeypatch.setattr(bootstrap, "DEFAULT_METRICS", AppMetrics(registry))
     started = asyncio.Event()
     health = HealthState()
     health.mark_subscription_active()
@@ -274,6 +287,7 @@ async def test_runtime_supervises_delivery_worker(monkeypatch, worker_fails, ena
             worker_stopped.set()
 
     async def start_receiver():
+        assert registry.get_sample_value("sentinel_chain_processed_block") == 42
         snapshot = health.snapshot()
         assert snapshot.startup_complete is True
         assert snapshot.alertmanager_ready is False
@@ -302,7 +316,7 @@ async def test_runtime_supervises_delivery_worker(monkeypatch, worker_fails, ena
             ),
             stop=AsyncMock(),
         ),
-        bot_data={},
+        bot_data={"block": 42},
         persistence=SimpleNamespace(flush=AsyncMock()),
         initialize=AsyncMock(),
         update_persistence=AsyncMock(),
@@ -315,7 +329,7 @@ async def test_runtime_supervises_delivery_worker(monkeypatch, worker_fails, ena
         cfg=SimpleNamespace(
             admin_ids=set(), block_from=0, alertmanager_webhook_sources=("evm",) if enabled else ()
         ),
-        ensure_state_containers=MagicMock(),
+        ensure_state_containers=lambda: BotStorage(application.bot_data),
         setup_signal_handlers=MagicMock(),
         establish_initial_checkpoint=AsyncMock(return_value=42),
         subscribe=AsyncMock(side_effect=subscription),

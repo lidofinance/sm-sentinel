@@ -211,8 +211,8 @@ def test_curated_module_adapter_batches_top_up_allocation_events_per_block():
         for aggregator in result.event_aggregators()
         for event_name in aggregator.event_names
     }
-    enabled_aggregator = aggregators["TopUpAllocationEnabled"]
-    assert aggregators["TopUpAllocationDisabled"].group != enabled_aggregator.group
+    aggregator = aggregators["TopUpAllocationEnabled"]
+    assert aggregators["TopUpAllocationDisabled"] is aggregator
     events = [
         Event(
             event="TopUpAllocationEnabled",
@@ -220,17 +220,25 @@ def test_curated_module_adapter_batches_top_up_allocation_events_per_block():
             block=123,
             tx=HexBytes("0xdeadbeef"),
             address=addresses.module,
-            log_index=node_operator_id,
+            log_index=node_operator_id + 1,
             transaction_index=0,
         )
         for node_operator_id in range(3)
     ]
-    disabled_event = replace(events[0], event="TopUpAllocationDisabled", log_index=10)
+    [upgrade_notification] = aggregator.aggregate(reversed(events))
+    assert upgrade_notification.source_events == tuple(events)
 
-    notifications = enabled_aggregator.aggregate([*reversed(events), disabled_event])
+    disabled_before = replace(events[1], event="TopUpAllocationDisabled", log_index=0)
+    disabled_after = replace(
+        events[0], event="TopUpAllocationDisabled", log_index=10, transaction_index=1
+    )
+    assert aggregator.window_for(disabled_after) == aggregator.window_for(events[0])
 
-    assert len(notifications) == 1
-    assert notifications[0].source_events == tuple(events)
+    notifications = aggregator.aggregate([disabled_after, *reversed(events), disabled_before])
+    assert {notice.event: notice.source_events for notice in notifications} == {
+        "TopUpAllocationEnabled": (events[1], events[2]),
+        "TopUpAllocationDisabled": (disabled_after,),
+    }
 
 
 def test_build_curated_module_adapter_uses_curated_module_abi():

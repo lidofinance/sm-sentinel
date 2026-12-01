@@ -75,8 +75,9 @@ async def test_delivery_goes_only_to_each_operators_subscribers(
 
 
 async def test_source_opt_out_applies_at_enqueue_and_delivery_for_one_chat(
-    database, module_adapter_factory, chat_migrations_factory
+    database, module_adapter_factory, chat_migrations_factory, caplog
 ):
+    caplog.set_level("INFO", logger="sentinel.services.alertmanager")
     storage = BotStorage({})
     subscriptions = {100: {"42", "7"}, 200: {"42"}}
     for chat_id, operator_ids in subscriptions.items():
@@ -99,7 +100,7 @@ async def test_source_opt_out_applies_at_enqueue_and_delivery_for_one_chat(
 
     async with database.transaction() as session:
         await AlertmanagerPreferences(session).set_enabled(100, "evm", enabled=False)
-    assert (await service.submit("evm", "after-opt-out", alerts)).queued_messages == 1
+    assert (await service.submit("evm", "after-opt-out", (*alerts, alerts[1]))).queued_messages == 1
     assert (await service.submit("other", "other-source", alerts)).queued_messages == 3
     while await service.deliver_one():
         pass
@@ -113,6 +114,16 @@ async def test_source_opt_out_applies_at_enqueue_and_delivery_for_one_chat(
     ]
     assert storage.resolve_target_chats({"7"}) == {100}
     assert await pending_count(database) == 0
+    assert [
+        (record.stage, record.source_id, record.node_operator_id, record.chat_id)
+        for record in caplog.records
+        if getattr(record, "reason", None) == "source_disabled"
+    ] == [
+        ("enqueue", "evm", "42", 100),
+        ("enqueue", "evm", "7", 100),
+        ("delivery", "evm", "42", 100),
+        ("delivery", "evm", "7", 100),
+    ]
 
     async with database.transaction() as session:
         await AlertmanagerPreferences(session).set_enabled(100, "evm", enabled=True)

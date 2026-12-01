@@ -153,11 +153,9 @@ order) are deduplicated for 60 seconds, and while their deliveries remain pendin
 publishers have independent receipts. Later identical reminders are allowed; an alert
 fingerprint is never treated as a permanent notification ID.
 
-An HTTP `202` acknowledges a committed outbox in `FILESTORAGE_PATH/sentinel.sqlite3`,
-not completed Telegram delivery. A batch with no eligible recipients is also accepted, with
-nothing queued. The response does not say how many messages were queued, so publishers cannot
-probe subscriptions; the admission log does (`queued_messages`, or `no eligible chats`), and
-each sent or dropped message is logged with its chat and operator.
+An HTTP `202` acknowledges that Sentinel processed the batch. The response reports whether
+Sentinel accepted it as new and how many alerts it received. Sentinel accepts a new batch
+even when it has no eligible recipients. Telegram delivery runs asynchronously.
 
 In a private chat, open `/start` → **Alertmanager alerts** and tap a source to turn its
 alerts off or on across your operator subscriptions. Sources are enabled by default. Each
