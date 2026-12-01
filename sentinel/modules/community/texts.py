@@ -220,9 +220,6 @@ ADMIN_BROADCAST_PREVIEW_ALL = "Broadcast preview for all subscribers:"
 ADMIN_BROADCAST_PREVIEW_SELECTED = "Broadcast preview for: {targets}"
 BUTTON_SEND_BROADCAST = "Send broadcast"
 ADMIN_PRIVATE_CHAT_REQUIRED = "Admin tools are only available in a private chat with the bot. Please open a private chat to continue."
-NO_NEW_BLOCKS_ADMIN_ALERT = (
-    "⚠️ No new blocks processed in the last {minutes} minutes. Latest block: {block}"
-)
 FOLLOW_NODE_OPERATOR_TEXT = (
     "Please enter one or more Node Operator IDs you want to follow, separated by commas:"
 )
@@ -261,7 +258,6 @@ CommunityTexts = BotTexts(
     ADMIN_BROADCAST_PREVIEW_SELECTED=ADMIN_BROADCAST_PREVIEW_SELECTED,
     BUTTON_SEND_BROADCAST=BUTTON_SEND_BROADCAST,
     ADMIN_PRIVATE_CHAT_REQUIRED=ADMIN_PRIVATE_CHAT_REQUIRED,
-    NO_NEW_BLOCKS_ADMIN_ALERT=NO_NEW_BLOCKS_ADMIN_ALERT,
     FOLLOW_NODE_OPERATOR_TEXT=FOLLOW_NODE_OPERATOR_TEXT,
     FOLLOW_NODE_OPERATOR_FOLLOWING=FOLLOW_NODE_OPERATOR_FOLLOWING,
     UNFOLLOW_NODE_OPERATOR_TEXT=UNFOLLOW_NODE_OPERATOR_TEXT,
@@ -319,13 +315,13 @@ def deposited_signing_keys_count_changed(entries: list[tuple[str, int, int]]):
 
 
 @register_event_message("GeneralDelayedPenaltyCancelled")
-def general_delayed_penalty_cancelled(remaining):
+def general_delayed_penalty_cancelled(amount):
     return markdown(
         "😮‍💨 ",
         Bold("General delayed penalty cancelled"),
         nl(),
-        "Remaining amount: ",
-        Code(remaining),
+        "Cancelled amount: ",
+        Code(amount),
     )
 
 

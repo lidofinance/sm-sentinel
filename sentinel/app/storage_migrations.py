@@ -1,29 +1,40 @@
 import logging
-from collections.abc import MutableMapping
-from typing import Any
 
-from sentinel.app.storage import AggregationWindowStore, DigestStore
-from sentinel.services.digest import DigestGroups
+from sentinel.app.storage import AggregationWindowStore
+from sentinel.modules.aggregation import AggregationWindow, TopUpAllocationAggregator
 
 logger = logging.getLogger(__name__)
 
-LEGACY_DEPOSIT_AGGREGATION_GROUP = "deposited_signing_key_counts"
-LEGACY_DIGEST_EVENTS_KEY = "digest_events"
+LEGACY_TOP_UP_ALLOCATION_GROUPS = frozenset(
+    {"top_up_allocations_enabled", "top_up_allocations_disabled"}
+)
 
 
-def migrate_legacy_storage(bot_data: MutableMapping[str, Any]) -> None:
-    events = [
-        *DigestStore.parse_events(bot_data.pop(LEGACY_DIGEST_EVENTS_KEY, None)),
-        *AggregationWindowStore.pop_group_events(
-            bot_data,
-            LEGACY_DEPOSIT_AGGREGATION_GROUP,
-        ),
+def migrate_top_up_allocation_windows(store: AggregationWindowStore) -> None:
+    windows = store.pending()
+    legacy_windows = [
+        window for window in windows if window.group in LEGACY_TOP_UP_ALLOCATION_GROUPS
     ]
-    if not events:
+    if not legacy_windows:
         return
 
-    DigestStore(bot_data).extend(DigestGroups.DEPOSITED_SIGNING_KEYS, events)
+    aggregator = TopUpAllocationAggregator()
+    current_by_block = {
+        window.start_block: window for window in windows if window.group == aggregator.group.name
+    }
+    merged_by_block: dict[int, AggregationWindow] = {}
+    for window in legacy_windows:
+        for event in window.events:
+            merged = merged_by_block.get(event.block) or current_by_block.get(event.block)
+            if merged is None:
+                merged = aggregator.window_for(event)
+            merged_by_block[event.block] = merged.with_event(event)
+
+    for merged in merged_by_block.values():
+        store.upsert_pending(merged)
+    for window in legacy_windows:
+        store.discard(window)
     logger.info(
-        "Migrated legacy deposit aggregation to digest storage",
-        extra={"source_event_count": len(events)},
+        "Migrated legacy top-up allocation windows",
+        extra={"window_count": len(merged_by_block)},
     )

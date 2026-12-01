@@ -58,12 +58,8 @@ class AggregationGroups:
         name="bond_curve_weight_changes",
         window_blocks=1,
     )
-    TOP_UP_ALLOCATIONS_ENABLED = AggregationGroup(
-        name="top_up_allocations_enabled",
-        window_blocks=1,
-    )
-    TOP_UP_ALLOCATIONS_DISABLED = AggregationGroup(
-        name="top_up_allocations_disabled",
+    TOP_UP_ALLOCATION_CHANGES = AggregationGroup(
+        name="top_up_allocation_changes",
         window_blocks=1,
     )
 
@@ -165,15 +161,35 @@ class GlobalEventAggregator(EventAggregator):
         )
 
     def aggregate(self, events: Iterable[Event]) -> list[EventNotification]:
-        source_events = tuple(
-            sorted(
-                (event for event in events if event.event in self.event_names),
-                key=lambda event: (event.block, event.transaction_index, event.log_index),
-            )
-        )
+        source_events = tuple(self._ordered_events(events))
         if not source_events:
             return []
         return [EventNotification(source_events=source_events)]
+
+    def _ordered_events(self, events: Iterable[Event]) -> list[Event]:
+        return sorted(
+            (event for event in events if event.event in self.event_names),
+            key=lambda event: (event.block, event.transaction_index, event.log_index),
+        )
+
+
+@dataclass(frozen=True, slots=True)
+class TopUpAllocationAggregator(GlobalEventAggregator):
+    group: AggregationGroup = AggregationGroups.TOP_UP_ALLOCATION_CHANGES
+    event_names: frozenset[str] = frozenset({TOP_UP_ALLOCATION_ENABLED, TOP_UP_ALLOCATION_DISABLED})
+
+    def aggregate(self, events: Iterable[Event]) -> list[EventNotification]:
+        last_by_operator: dict[int, Event] = {}
+        for event in reversed(self._ordered_events(events)):
+            last_by_operator.setdefault(int(event.args["nodeOperatorId"]), event)
+
+        events_by_status: dict[str, list[Event]] = {}
+        for event in reversed(last_by_operator.values()):
+            events_by_status.setdefault(event.event, []).append(event)
+        return [
+            EventNotification(source_events=tuple(status_events))
+            for status_events in events_by_status.values()
+        ]
 
 
 @dataclass(frozen=True, slots=True)

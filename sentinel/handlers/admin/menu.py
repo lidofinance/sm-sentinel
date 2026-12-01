@@ -5,7 +5,6 @@ from telegram import InlineKeyboardButton, InlineKeyboardMarkup, Update
 from sentinel.handlers.admin.common import admin_only
 from sentinel.handlers.state import Callback, States
 from sentinel.handlers.utils import get_active_subscription_counts, get_subscription_totals
-from sentinel.utils import chunk_text
 
 if TYPE_CHECKING:
     from sentinel.app.context import BotContext
@@ -73,28 +72,14 @@ async def subscriptions(update: Update, context: "BotContext"):
             )
         full_text = "\n".join(lines)
 
-    chunks = chunk_text(full_text)
     texts = context.runtime.module_adapter.texts
     back_keyboard = InlineKeyboardMarkup(
         [[InlineKeyboardButton(texts.BUTTON_BACK, callback_data=Callback.BACK.value)]]
     )
 
     if query is not None:
-        if len(chunks) == 1:
-            await query.edit_message_text(text=chunks[0], reply_markup=back_keyboard)
-        else:
-            await query.edit_message_text(text=chunks[0], reply_markup=None)
-            for chunk in chunks[1:-1]:
-                await context.bot.send_message(chat_id=chat_id, text=chunk)
-            await context.bot.send_message(
-                chat_id=chat_id, text=chunks[-1], reply_markup=back_keyboard
-            )
+        await query.edit_message_text(text=full_text, reply_markup=back_keyboard)
         return States.ADMIN
 
-    if len(chunks) == 1:
-        await context.bot.send_message(chat_id=chat_id, text=chunks[0], reply_markup=back_keyboard)
-    else:
-        for chunk in chunks[:-1]:
-            await context.bot.send_message(chat_id=chat_id, text=chunk)
-        await context.bot.send_message(chat_id=chat_id, text=chunks[-1], reply_markup=back_keyboard)
+    await context.bot.send_message(chat_id=chat_id, text=full_text, reply_markup=back_keyboard)
     return States.WELCOME

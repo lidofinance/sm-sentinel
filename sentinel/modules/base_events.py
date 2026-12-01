@@ -76,14 +76,19 @@ class BaseModule(EventMessageEngineBase):
             render=render,
         )
 
-    async def total_signing_keys_count_changed(self, event: EventNotification):
+    async def total_signing_keys_count_changed(self, event: EventNotification) -> str | None:
         first_event = event.source_events[0]
-        template = self._require_message_template(event.event)
         node_operator = await self.module.functions.getNodeOperator(
             event.args["nodeOperatorId"]
         ).call(block_identifier=first_event.block - 1)
+        count = event.args["totalKeysCount"]
+        count_before = node_operator.totalAddedKeys
+        if count == count_before:
+            return None
+
+        template = self._require_message_template(event.event)
         footer = await self.notification_footer(event)
-        return template(event.args["totalKeysCount"], node_operator.totalAddedKeys) + footer
+        return template(count, count_before) + footer
 
     async def vetted_signing_keys_count_decreased(self, event: EventNotification):
         template = self._require_message_template(event.event)
@@ -223,12 +228,7 @@ class BaseModule(EventMessageEngineBase):
 
     async def general_delayed_penalty_cancelled(self, event: EventNotification):
         template = self._require_message_template(event.event)
-        remaining_amount = humanize_wei(
-            await self.accounting.functions.getActualLockedBond(event.args["nodeOperatorId"]).call(
-                block_identifier=event.block
-            )
-        )
-        return template(remaining_amount) + await self.notification_footer(event)
+        return template(humanize_wei(event.args["amount"])) + await self.notification_footer(event)
 
     async def general_delayed_penalty_compensated(self, event: EventNotification):
         template = self._require_message_template(event.event)

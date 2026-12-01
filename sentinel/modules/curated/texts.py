@@ -258,9 +258,6 @@ ADMIN_PRIVATE_CHAT_REQUIRED = (
     "Admin tools are only available in a private chat with the bot. "
     "Please open a private chat to continue."
 )
-NO_NEW_BLOCKS_ADMIN_ALERT = (
-    "⚠️ No new blocks processed in the last {minutes} minutes. Latest block: {block}"
-)
 FOLLOW_NODE_OPERATOR_TEXT = (
     "Choose a Curated Node Operator below, or enter one or more Node Operator IDs "
     "separated by commas:"
@@ -301,7 +298,6 @@ CuratedTexts = BotTexts(
     ADMIN_BROADCAST_PREVIEW_SELECTED=ADMIN_BROADCAST_PREVIEW_SELECTED,
     BUTTON_SEND_BROADCAST=BUTTON_SEND_BROADCAST,
     ADMIN_PRIVATE_CHAT_REQUIRED=ADMIN_PRIVATE_CHAT_REQUIRED,
-    NO_NEW_BLOCKS_ADMIN_ALERT=NO_NEW_BLOCKS_ADMIN_ALERT,
     FOLLOW_NODE_OPERATOR_TEXT=FOLLOW_NODE_OPERATOR_TEXT,
     FOLLOW_NODE_OPERATOR_FOLLOWING=FOLLOW_NODE_OPERATOR_FOLLOWING,
     UNFOLLOW_NODE_OPERATOR_TEXT=UNFOLLOW_NODE_OPERATOR_TEXT,
@@ -722,13 +718,13 @@ def general_delayed_penalty_settled(amount):
 
 
 @register_event_message("GeneralDelayedPenaltyCancelled")
-def general_delayed_penalty_cancelled(remaining):
+def general_delayed_penalty_cancelled(amount):
     return markdown(
         "😮‍💨 ",
         Bold("General delayed penalty cancelled"),
         nl(),
-        "Remaining amount: ",
-        Code(remaining),
+        "Cancelled amount: ",
+        Code(amount),
     )
 
 

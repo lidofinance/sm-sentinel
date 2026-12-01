@@ -22,11 +22,12 @@ from sentinel.app.module_adapter import build_module_adapter_from_addresses
 from sentinel.app.runtime import BotRuntime
 from sentinel.app.secrets import load_environment_files
 from sentinel.app.storage import BotStorage, BotStorageCache, RuntimeIdentity, create_persistence
-from sentinel.app.storage_migrations import migrate_legacy_storage
+from sentinel.app.storage_migrations import migrate_top_up_allocation_windows
 from sentinel.app.telegram_adapters import (
     TelegramNotificationHandler,
     TelegramNotificationSink,
 )
+from sentinel.app.telegram_bot import SentinelBot
 from sentinel.chain import SharedChainConnection
 from sentinel.config import load_config_from_env, set_config
 from sentinel.utils import normalize_block_number
@@ -177,27 +178,24 @@ async def create_runtime() -> BotRuntime:
 
         context_types = ContextTypes(context=BotContext)
         telegram_httpx_kwargs = {"headers": {"User-Agent": application_user_agent()}}
+        bot = SentinelBot(
+            token=cfg.token,
+            request=MetricsHTTPXRequest(
+                DEFAULT_METRICS.telegram, httpx_kwargs=telegram_httpx_kwargs
+            ),
+            get_updates_request=MetricsHTTPXRequest(
+                DEFAULT_METRICS.telegram, httpx_kwargs=telegram_httpx_kwargs
+            ),
+            rate_limiter=AIORateLimiter(max_retries=5),
+        )
 
         application = cast(
             SentinelApplication,
             ApplicationBuilder()
             .application_class(SentinelApplication)
-            .token(cfg.token)
-            .request(
-                MetricsHTTPXRequest(
-                    DEFAULT_METRICS.telegram,
-                    httpx_kwargs=telegram_httpx_kwargs,
-                )
-            )
-            .get_updates_request(
-                MetricsHTTPXRequest(
-                    DEFAULT_METRICS.telegram,
-                    httpx_kwargs=telegram_httpx_kwargs,
-                )
-            )
+            .bot(bot)
             .context_types(context_types)
             .persistence(persistence)
-            .rate_limiter(AIORateLimiter(max_retries=5))
             .build(),
         )
 
@@ -227,7 +225,6 @@ async def create_runtime() -> BotRuntime:
             lambda: module_supervisor.event_messages,
         )
         job_context = JobContext(
-            module_supervisor.get_block_number,
             config=cfg,
             digest_names=module_supervisor.digest_names,
             secret_bundle=secret_bundle,
@@ -324,11 +321,11 @@ async def _run(runtime: BotRuntime) -> None:
     try:
         await _bind_persistence_runtime(application, runtime.runtime_identity)
         await runtime.database.open()
-        migrate_legacy_storage(application.bot_data)
         await runtime.chat_migrations.recover()
         persisted_block = application.bot_data.get("block")
         # PTB replaces bot_data during initialize(). Bind scrapes to the restored storage.
         storage = module_supervisor.ensure_state_containers()
+        migrate_top_up_allocation_windows(storage.aggregation_windows)
         DEFAULT_METRICS.chain.bind(
             health=runtime.health, processed_block=lambda: storage.block.value
         )

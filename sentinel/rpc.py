@@ -1,6 +1,5 @@
 import asyncio
 import logging
-from contextlib import suppress
 from typing import Any, Protocol, cast
 
 from web3 import AsyncWeb3
@@ -28,6 +27,8 @@ from sentinel.web3_event_log_reader import Web3EventLogReader
 
 logger = logging.getLogger(__name__)
 logging.getLogger("web3.providers.persistent.subscription_manager").setLevel(logging.WARNING)
+
+SUBSCRIPTION_STOP_TIMEOUT_SECONDS = 5.0
 
 
 def _subscription_item_sort_key(item: Event | Block) -> tuple[int, int, int, int]:
@@ -58,7 +59,7 @@ class Subscription:
         self._shutdown_event = asyncio.Event()
         self._subscriptions_started = asyncio.Event()
         self._stop_lock = asyncio.Lock()
-        self._subscriptions_detached = False
+        self._stopped = False
         self._w3 = w3
         self.cfg: Config = get_config()
         event_bindings = build_event_bindings(module_adapter)
@@ -139,17 +140,31 @@ class Subscription:
 
         self.request_shutdown()
         async with self._stop_lock:
-            if not self._subscriptions_detached:
+            if self._stopped:
+                return
+            try:
                 if unsubscribe:
-                    try:
+                    async with asyncio.timeout(SUBSCRIPTION_STOP_TIMEOUT_SECONDS):
                         await self._w3.subscription_manager.unsubscribe_all()
-                    except RpcAvailabilityError:
-                        pass
-                self._subscriptions_detached = True
-        if hasattr(self._w3.provider, "disconnect"):
-            with suppress(RpcAvailabilityError):
-                await self._w3.provider.disconnect()
-        self._health.mark_subscription_inactive()
+            except TimeoutError:
+                logger.warning("Timed out unsubscribing from RPC during shutdown")
+            except RpcAvailabilityError:
+                pass
+            finally:
+                await self._disconnect()
+            self._stopped = True
+
+    async def _disconnect(self) -> None:
+        try:
+            if hasattr(self._w3.provider, "disconnect"):
+                async with asyncio.timeout(SUBSCRIPTION_STOP_TIMEOUT_SECONDS):
+                    await self._w3.provider.disconnect()
+        except TimeoutError:
+            logger.warning("Timed out disconnecting the subscription provider")
+        except RpcAvailabilityError:
+            pass
+        finally:
+            self._health.mark_subscription_inactive()
 
     async def subscribe(self):
         if self._shutdown_event.is_set():

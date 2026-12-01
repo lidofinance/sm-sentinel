@@ -199,7 +199,6 @@ class ModuleRuntimeSupervisor:
     async def _subscribe_until_restarted_or_stopped(self) -> bool:
         raw_subscription = self.raw_subscription
         await self.module_runtime.resume_pending_aggregations()
-        self._module_runtime_restarted.clear()
         raw_subscription_task = asyncio.create_task(raw_subscription.subscribe())
         restart_task = asyncio.create_task(self._module_runtime_restarted.wait())
         subscribed_task: asyncio.Task[None] | None = None
@@ -212,12 +211,10 @@ class ModuleRuntimeSupervisor:
                     {raw_subscription_task, restart_task, subscribed_task},
                     return_when=asyncio.FIRST_COMPLETED,
                 )
-                if restart_task in done:
-                    await raw_subscription.stop()
-                    await raw_subscription_task
-                    return True
                 if raw_subscription_task in done:
                     return await self._handle_subscription_result(raw_subscription_task)
+                if restart_task in done:
+                    return False
                 await subscribed_task
                 try:
                     await self._replay_pending_blocks_after_restart()
@@ -231,11 +228,9 @@ class ModuleRuntimeSupervisor:
                 {raw_subscription_task, restart_task},
                 return_when=asyncio.FIRST_COMPLETED,
             )
-            if restart_task in done:
-                await raw_subscription.stop()
-                await raw_subscription_task
-                return True
-            return await self._handle_subscription_result(raw_subscription_task)
+            if raw_subscription_task in done:
+                return await self._handle_subscription_result(raw_subscription_task)
+            return False
         finally:
             for task in (subscribed_task, raw_subscription_task, restart_task):
                 if task is None or task.done():
@@ -243,6 +238,9 @@ class ModuleRuntimeSupervisor:
                 task.cancel()
                 with suppress(asyncio.CancelledError):
                     await task
+            if self._shutdown_requested:
+                # A listener can stay blocked after its provider has been closed.
+                await raw_subscription.stop()
 
     async def _handle_subscription_result(
         self,
