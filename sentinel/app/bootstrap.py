@@ -27,6 +27,7 @@ from sentinel.app.telegram_adapters import (
     TelegramNotificationHandler,
     TelegramNotificationSink,
 )
+from sentinel.app.telegram_bot import SentinelBot
 from sentinel.chain import SharedChainConnection
 from sentinel.config import load_config_from_env, set_config
 from sentinel.utils import normalize_block_number
@@ -177,27 +178,24 @@ async def create_runtime() -> BotRuntime:
 
         context_types = ContextTypes(context=BotContext)
         telegram_httpx_kwargs = {"headers": {"User-Agent": application_user_agent()}}
+        bot = SentinelBot(
+            token=cfg.token,
+            request=MetricsHTTPXRequest(
+                DEFAULT_METRICS.telegram, httpx_kwargs=telegram_httpx_kwargs
+            ),
+            get_updates_request=MetricsHTTPXRequest(
+                DEFAULT_METRICS.telegram, httpx_kwargs=telegram_httpx_kwargs
+            ),
+            rate_limiter=AIORateLimiter(max_retries=5),
+        )
 
         application = cast(
             SentinelApplication,
             ApplicationBuilder()
             .application_class(SentinelApplication)
-            .token(cfg.token)
-            .request(
-                MetricsHTTPXRequest(
-                    DEFAULT_METRICS.telegram,
-                    httpx_kwargs=telegram_httpx_kwargs,
-                )
-            )
-            .get_updates_request(
-                MetricsHTTPXRequest(
-                    DEFAULT_METRICS.telegram,
-                    httpx_kwargs=telegram_httpx_kwargs,
-                )
-            )
+            .bot(bot)
             .context_types(context_types)
             .persistence(persistence)
-            .rate_limiter(AIORateLimiter(max_retries=5))
             .build(),
         )
 

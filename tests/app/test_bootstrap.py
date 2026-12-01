@@ -221,6 +221,7 @@ async def test_webhook_is_bound_to_validated_rpc_and_discovered_module(
 
     runtime = await create_runtime()
     try:
+        assert isinstance(runtime.application.bot, bootstrap.SentinelBot)
         provider.validate_endpoint_chain_ids.assert_awaited_once()
         assert adapter_factory.call_args.args[0] is addresses
         server_factory.assert_called_once()
