@@ -18,6 +18,7 @@ from sentinel.modules.formatting import (
     block_footer_tx_only,
     markdown,
     nl,
+    node_operator_line,
     read_field,
     transaction_footer,
     transaction_footer_tx_only,
@@ -315,11 +316,11 @@ EVENT_EMITS = "Event {} emitted with data: \n{}"
 
 
 def event_transaction_footer(no_id, tx_link: str) -> Text:
-    return transaction_footer(f"nodeOperatorId: {no_id}", tx_link)
+    return transaction_footer(node_operator_line(no_id), tx_link)
 
 
 def event_transaction_footer_with_operator_name(no_id, name, tx_link: str) -> Text:
-    return transaction_footer(f"Node Operator: #{no_id} - {name}", tx_link)
+    return transaction_footer(node_operator_line(no_id, name), tx_link)
 
 
 def event_transaction_footer_tx_only(tx_link: str) -> Text:
@@ -327,11 +328,11 @@ def event_transaction_footer_tx_only(tx_link: str) -> Text:
 
 
 def event_block_footer(no_id, block_links: list[tuple[str, str]]) -> Text:
-    return block_footer(f"nodeOperatorId: {no_id}", block_links)
+    return block_footer(node_operator_line(no_id), block_links)
 
 
 def event_block_footer_with_operator_name(no_id, name, block_links: list[tuple[str, str]]) -> Text:
-    return block_footer(f"Node Operator: #{no_id} - {name}", block_links)
+    return block_footer(node_operator_line(no_id, name), block_links)
 
 
 def event_block_footer_tx_only(block_links: list[tuple[str, str]]) -> Text:

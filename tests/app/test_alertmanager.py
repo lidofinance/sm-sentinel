@@ -201,6 +201,29 @@ async def test_http_batch_delivers_only_each_operators_text_to_its_subscribers(r
     assert all("First operator" not in text for chat_id, text in deliveries if chat_id == 200)
 
 
+async def test_http_batch_renders_cached_operator_name_and_falls_back_to_id(
+    receiver, payload, monkeypatch
+):
+    operator_names = {42: "Operator_[A]"}
+    monkeypatch.setattr(receiver.module_adapter, "cached_node_operator_name", operator_names.get)
+    second = copy.deepcopy(payload["alerts"][0])
+    second["labels"]["node_operator_id"] = "7"
+    payload["alerts"].append(second)
+
+    response = await receiver.client.post("/webhooks/alertmanager", json=payload)
+
+    assert response.status == HTTPStatus.ACCEPTED
+    await receiver.wait_for_messages(4)
+    assert [
+        (call.args[0], call.args[1].splitlines()[-2]) for call in receiver.sender.await_args_list
+    ] == [
+        (100, r"Node Operator: \#42 \- Operator\_\[A\]"),
+        (300, r"Node Operator: \#42 \- Operator\_\[A\]"),
+        (200, "nodeOperatorId: 7"),
+        (300, "nodeOperatorId: 7"),
+    ]
+
+
 async def test_receiver_shutdown_does_not_close_shared_database(receiver):
     await receiver.server.stop()
     async with receiver.database.transaction() as session:
