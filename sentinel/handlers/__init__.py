@@ -29,7 +29,19 @@ def build_conversation_handler() -> ConversationHandler:
     text_without_commands = filters.TEXT & ~filters.COMMAND
     broadcast_message = filters.ALL & ~filters.COMMAND
     return ConversationHandler(
-        entry_points=[CommandHandler("start", start.start)],
+        entry_points=[
+            CommandHandler("start", start.start),
+            # Group members can use these buttons without starting their own conversation.
+            CallbackQueryHandler(
+                start.alertmanager_settings,
+                pattern=rf"^(?:{Callback.ALERTMANAGER_SETTINGS}|{start.ALERTMANAGER_PAGE_PREFIX}[0-9]+)$",
+            ),
+            CallbackQueryHandler(
+                start.set_alertmanager_alerts,
+                pattern=rf"^{start.ALERTMANAGER_SOURCE_PREFIX}[0-9a-f]{{32}}:[01]$",
+            ),
+            CallbackQueryHandler(start.start_over, pattern=f"^{Callback.ALERTMANAGER_BACK}$"),
+        ],
         states={
             States.WELCOME: [
                 CallbackQueryHandler(
@@ -43,10 +55,6 @@ def build_conversation_handler() -> ConversationHandler:
                 CallbackQueryHandler(
                     start.followed_events,
                     pattern="^" + Callback.FOLLOWED_EVENTS.value + "$",
-                ),
-                CallbackQueryHandler(
-                    start.alertmanager_settings,
-                    pattern="^" + Callback.ALERTMANAGER_SETTINGS.value + "$",
                 ),
                 CallbackQueryHandler(
                     admin_menu,
@@ -78,17 +86,6 @@ def build_conversation_handler() -> ConversationHandler:
                 MessageHandler(text_without_commands, start.unfollow_node_operator_message),
             ],
             States.FOLLOWED_EVENTS: [
-                CallbackQueryHandler(start.start_over, pattern="^" + Callback.BACK.value + "$"),
-            ],
-            States.ALERTMANAGER_SETTINGS: [
-                CallbackQueryHandler(
-                    start.alertmanager_settings,
-                    pattern="^" + start.ALERTMANAGER_PAGE_PREFIX + r"[0-9]+$",
-                ),
-                CallbackQueryHandler(
-                    start.set_alertmanager_alerts,
-                    pattern="^" + start.ALERTMANAGER_SOURCE_PREFIX + r"[0-9a-f]{32}:[01]$",
-                ),
                 CallbackQueryHandler(start.start_over, pattern="^" + Callback.BACK.value + "$"),
             ],
             States.ADMIN: [
@@ -132,7 +129,8 @@ def build_conversation_handler() -> ConversationHandler:
                 MessageHandler(broadcast_message, broadcast_selected_message),
             ],
         },
-        fallbacks=[CommandHandler("start", start.start)],
+        fallbacks=[],
+        allow_reentry=True,
     )
 
 

@@ -11,7 +11,6 @@ class States(StrEnum):
     ADMIN_BROADCAST_MESSAGE_ALL = "7"
     ADMIN_BROADCAST_SELECT_NO = "8"
     ADMIN_BROADCAST_MESSAGE_SELECTED = "9"
-    ALERTMANAGER_SETTINGS = "10"
 
 
 class Callback(StrEnum):
@@ -27,3 +26,4 @@ class Callback(StrEnum):
     ADMIN_BROADCAST_CONFIRM_ALL = "10"
     ADMIN_BROADCAST_CONFIRM_SELECTED = "11"
     ALERTMANAGER_SETTINGS = "alertmanager"
+    ALERTMANAGER_BACK = "alertmanager_back"

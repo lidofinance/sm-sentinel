@@ -30,7 +30,8 @@ class AlertmanagerDisabledSourceRow(Base):
     __tablename__ = "alertmanager_disabled_sources"
     __table_args__ = (Index("alertmanager_disabled_sources_source", "source_id", "user_id"),)
 
-    user_id: Mapped[int] = mapped_column(primary_key=True)
+    # Keep the existing SQLite column, which also accepts group chat IDs.
+    chat_id: Mapped[int] = mapped_column("user_id", primary_key=True)
     source_id: Mapped[str] = mapped_column(primary_key=True)
 
 
