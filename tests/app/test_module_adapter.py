@@ -480,6 +480,9 @@ async def test_curated_module_adapter_lists_labeled_node_operator_options_from_c
     ]
     assert options_again == options
     assert label == "#2 - Operator Two"
+    assert adapter.cached_node_operator_name(2) == "Operator Two"
+    assert adapter.cached_node_operator_name(1) is None
+    assert adapter.cached_node_operator_name(3) is None
     assert meta_registry.functions.metadata_ids == [0, 1, 2]
     assert module_contract.functions.node_operator_count_calls == 1
     assert chain.enter_count == 2
@@ -512,6 +515,7 @@ async def test_curated_module_adapter_uses_label_cache_while_refreshing_operator
 
     await adapter.warm_up()
     adapter.remember_node_operator_label(0, "New Name")
+    assert adapter.cached_node_operator_name(0) == "New Name"
     adapter.remember_node_operator_added(1)
 
     options = await adapter.node_operator_options()

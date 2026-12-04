@@ -19,6 +19,7 @@ from sentinel.app.alertmanager_storage import (
     AlertmanagerPreferences,
     PendingAlertDelivery,
 )
+from sentinel.config import ExplorerLinks
 from sentinel.metrics.alertmanager import AlertmanagerMetrics
 from sentinel.modules.base import BaseModuleAdapter
 
@@ -60,6 +61,7 @@ class AlertmanagerDeliveryService:
         source_ids: frozenset[str],
         resolve_chats: Callable[[str], set[int]],
         send_message: Callable[[int, str], Awaitable[None]],
+        explorers: ExplorerLinks = ExplorerLinks(None, None),
         clock: Callable[[], float] = time.time,
     ) -> None:
         self._database = database
@@ -71,6 +73,7 @@ class AlertmanagerDeliveryService:
         self._source_ids = source_ids
         self._resolve_chats = resolve_chats
         self._send_message = send_message
+        self._explorers = explorers
         self._clock = clock
         self._wake = asyncio.Event()
         self._metrics_lock = asyncio.Lock()
@@ -141,7 +144,13 @@ class AlertmanagerDeliveryService:
                 recipients = subscribers - disabled_recipients
                 if not recipients:
                     continue
-                messages = alert.messages(source_id=source_id)
+                messages = alert.messages(
+                    source_id=source_id,
+                    explorers=self._explorers,
+                    node_operator_name=self._module_adapter.cached_node_operator_name(
+                        int(alert.node_operator_id)
+                    ),
+                )
                 for chat_id in sorted(recipients):
                     deliveries.extend(
                         (alert.node_operator_id, chat_id, message) for message in messages

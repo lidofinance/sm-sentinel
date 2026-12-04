@@ -2,9 +2,8 @@
 
 from dataclasses import dataclass
 
-from sqlalchemy import delete, func, insert, select, update
+from sqlalchemy import delete, func, insert, literal, select, update
 from sqlalchemy.dialects.sqlite import insert as sqlite_insert
-from sqlalchemy.ext.asyncio import AsyncSession
 
 from sentinel.app.chat_migration import ChatScopedRepository
 from sentinel.app.database_models import (
@@ -31,47 +30,62 @@ class PendingAlertDelivery:
     message: str
 
 
-class AlertmanagerPreferences:
-    """Opt-outs keyed by Telegram user ID and authenticated source ID."""
+class AlertmanagerPreferences(ChatScopedRepository):
+    """Opt-outs keyed by Telegram chat ID and authenticated source ID."""
 
-    def __init__(self, session: AsyncSession) -> None:
-        self._session = session
-
-    async def disabled_sources(self, user_id: int) -> set[str]:
+    async def disabled_sources(self, chat_id: int) -> set[str]:
         sources = await self._session.scalars(
             select(AlertmanagerDisabledSourceRow.source_id).where(
-                AlertmanagerDisabledSourceRow.user_id == user_id
+                AlertmanagerDisabledSourceRow.chat_id == chat_id
             )
         )
         return set(sources)
 
     async def disabled_recipients(self, source_id: str) -> set[int]:
-        users = await self._session.scalars(
-            select(AlertmanagerDisabledSourceRow.user_id).where(
+        chats = await self._session.scalars(
+            select(AlertmanagerDisabledSourceRow.chat_id).where(
                 AlertmanagerDisabledSourceRow.source_id == source_id
             )
         )
-        return set(users)
+        return set(chats)
 
-    async def is_disabled(self, user_id: int, source_id: str) -> bool:
+    async def is_disabled(self, chat_id: int, source_id: str) -> bool:
         return (
-            await self._session.get(AlertmanagerDisabledSourceRow, (user_id, source_id)) is not None
+            await self._session.get(AlertmanagerDisabledSourceRow, (chat_id, source_id)) is not None
         )
 
-    async def set_enabled(self, user_id: int, source_id: str, *, enabled: bool) -> None:
+    async def set_enabled(self, chat_id: int, source_id: str, *, enabled: bool) -> bool:
+        """Set the preference in the caller's write transaction and report a change."""
+        was_enabled = not await self.is_disabled(chat_id, source_id)
+        if enabled == was_enabled:
+            return False
         if enabled:
             await self._session.execute(
                 delete(AlertmanagerDisabledSourceRow).where(
-                    AlertmanagerDisabledSourceRow.user_id == user_id,
+                    AlertmanagerDisabledSourceRow.chat_id == chat_id,
                     AlertmanagerDisabledSourceRow.source_id == source_id,
                 )
             )
         else:
             await self._session.execute(
                 sqlite_insert(AlertmanagerDisabledSourceRow)
-                .values(user_id=user_id, source_id=source_id)
+                .values(chat_id=chat_id, source_id=source_id)
                 .on_conflict_do_nothing()
             )
+        return True
+
+    async def migrate_chat_id(self, old_chat_id: int, new_chat_id: int) -> None:
+        opt_outs = AlertmanagerDisabledSourceRow
+        old_chat = opt_outs.chat_id == old_chat_id
+        await self._session.execute(
+            sqlite_insert(opt_outs)
+            .from_select(
+                [opt_outs.chat_id, opt_outs.source_id],
+                select(literal(new_chat_id), opt_outs.source_id).where(old_chat),
+            )
+            .on_conflict_do_nothing()
+        )
+        await self._session.execute(delete(opt_outs).where(old_chat))
 
 
 class AlertmanagerOutbox(ChatScopedRepository):

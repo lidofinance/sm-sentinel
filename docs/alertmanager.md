@@ -91,7 +91,8 @@ For example, the relevant fields of a webhook are:
       },
       "annotations": {
         "title": "Missed attestations",
-        "description": "30 validators missed attestations in the last 3 epochs"
+        "description": "30 validators missed attestations in the last 3 epochs",
+        "epoch": "450000"
       }
     }
   ]
@@ -107,16 +108,30 @@ as on-chain notifications:
 30 validators missed attestations in the last 3 epochs
 
 nodeOperatorId: 42
+Epoch 450000
 Source: evm
 ```
 
 The bold first line is `annotations.title`, or `alertname` when the title is missing or blank.
-`annotations.description` is the message body; other annotations such as `summary` are not
-forwarded. The footer has the Node Operator ID and the authenticated publisher ID. Labels and
-annotations are escaped for Telegram MarkdownV2, so any HTML/Markdown in them is shown
-literally. Group annotations are not forwarded. Long text is split to fit Telegram's message
+`annotations.description` is the message body. The footer has the Node Operator ID, links to
+relevant explorer pages, and the authenticated publisher ID. Displayed text is escaped for
+Telegram MarkdownV2. Group annotations are not forwarded. Long text is split to fit Telegram's message
 limit. A `resolved` alert gets
 `ℹ️` and a `(resolved)` suffix: this is the source's status, not proof of operator recovery.
+
+Send optional reference values as strings in each alert's `annotations`. This lets the values
+change between evaluations while the alert keeps its existing label identity.
+
+| Field | Explorer page |
+| --- | --- |
+| `epoch`, `slot` | Epoch or slot on `BEACONCHAIN_URL` |
+| `validator_index` or `validator_pubkey` | Validator on `BEACONCHAIN_URL` (index takes precedence) |
+| `block_number` | Execution block on `ETHERSCAN_URL` |
+| `tx_hash` | Transaction on `ETHERSCAN_URL` |
+| `address` | Account or contract on `ETHERSCAN_URL` |
+
+Use unsigned decimal values for numbers and fixed-length hex for hashes, pubkeys, and addresses.
+Sentinel skips invalid values and links whose explorer is unconfigured.
 
 Example Alertmanager configuration for one network/module (adapt the URL and existing routes):
 
@@ -157,10 +172,11 @@ An HTTP `202` acknowledges that Sentinel processed the batch. The response repor
 Sentinel accepted it as new and how many alerts it received. Sentinel accepts a new batch
 even when it has no eligible recipients. Telegram delivery runs asynchronously.
 
-In a private chat, open `/start` → **Alertmanager alerts** and tap a source to turn its
-alerts off or on across your operator subscriptions. Sources are enabled by default. Each
-change is committed to `FILESTORAGE_PATH/sentinel.sqlite3` before the bot refreshes the menu.
-The bot checks the setting when queuing alerts and again immediately before sending.
+In a private chat, group, or supergroup, open `/start` → **Alertmanager alerts** and tap a source
+to turn its alerts off or on across the chat's operator subscriptions. Any group member can change
+the group's settings. The bot posts each change in the same group or forum topic with the source,
+its new state, and the member who changed it. Sources are enabled by default. While a source is
+off, the bot skips its alerts, including messages already queued for the chat.
 
 Pending messages survive restarts and cancellation;
 subscriptions are rechecked before sending. Sending relies on PTB and the shared
@@ -172,7 +188,7 @@ such as a temporarily unavailable database, are logged and retried with a backof
 accepts a message but before its acknowledgement is stored can produce a duplicate.
 Keep the persistence directory mounted, and run one bot process per directory. The shared
 database identity binds all persisted state, including the outbox, to the instance's chain
-and module. Telegram chat migration updates subscriptions and all pending deliveries,
+and module. Telegram chat migration moves subscriptions, Alertmanager preferences, and pending deliveries,
 whether discovered through a migration update or `ChatMigrated` during sending.
 Queue ordering is preserved; a result from an in-flight send to the old chat cannot delete
 a delivery already moved to the new chat.
@@ -226,7 +242,7 @@ and chain/module runtime identity. Startup checks existing database ownership be
 Alembic. Schema upgrades and initial identity binding share one transaction, including when
 the webhook receiver is disabled. Repositories receive a session and use namespaced tables.
 Alertmanager uses `alertmanager_requests` and `alertmanager_deliveries` for its outbox, and
-`alertmanager_disabled_sources` for opt-outs keyed by Telegram user ID and source ID.
+`alertmanager_disabled_sources` for opt-outs keyed by Telegram chat ID and source ID.
 A repository that stores Telegram chat IDs
 subclasses `ChatScopedRepository` and is registered with `ChatMigrationService` in bootstrap,
 so chat migrations move its rows in the same transaction as the journal entry.
