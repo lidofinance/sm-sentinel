@@ -175,9 +175,8 @@ even when it has no eligible recipients. Telegram delivery runs asynchronously.
 In a private chat, group, or supergroup, open `/start` → **Alertmanager alerts** and tap a source
 to turn its alerts off or on across the chat's operator subscriptions. Any group member can change
 the group's settings. The bot posts each change in the same group or forum topic with the source,
-its new state, and the member who changed it. Sources are enabled by default. The bot saves each
-change in `FILESTORAGE_PATH/sentinel.sqlite3` before posting it and refreshing the menu.
-The bot checks the setting when queuing alerts and again immediately before sending.
+its new state, and the member who changed it. Sources are enabled by default. While a source is
+off, the bot skips its alerts, including messages already queued for the chat.
 
 Pending messages survive restarts and cancellation;
 subscriptions are rechecked before sending. Sending relies on PTB and the shared
