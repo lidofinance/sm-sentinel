@@ -124,6 +124,10 @@ class BaseModuleAdapter:
     async def node_operator_label(self, operator_id: int) -> str:
         return f"#{operator_id}"
 
+    def cached_node_operator_name(self, operator_id: int) -> str | None:
+        """Return a known operator name without accessing the chain."""
+        return None
+
     async def node_operator_options(self) -> tuple[NodeOperatorOption, ...]:
         return ()
 

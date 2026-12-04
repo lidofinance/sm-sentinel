@@ -7,7 +7,7 @@ from typing import Annotated, Literal, TypeAlias
 
 from pydantic import BaseModel, BeforeValidator, ConfigDict, Field, ValidationError, field_validator
 
-from sentinel.modules.formatting import Bold, Text, markdown, nl
+from sentinel.modules.formatting import Bold, Text, markdown, nl, node_operator_line
 
 MAX_ALERTS_PER_REQUEST = 1000
 TELEGRAM_MESSAGE_UNITS = 4000
@@ -117,7 +117,7 @@ class OperatorAlert:
         """The `title` annotation, or `alertname` when the source does not provide one."""
         return self.title if self.title.strip() else self.name
 
-    def messages(self, *, source_id: str) -> tuple[str, ...]:
+    def messages(self, *, source_id: str, node_operator_name: str | None = None) -> tuple[str, ...]:
         """Render MarkdownV2 messages in the bot's notification style.
 
         Labels and annotations are escaped, so their markup is shown literally.
@@ -131,9 +131,8 @@ class OperatorAlert:
             parts.append((Text, " (resolved)"))
         if self.description:
             parts.append((Text, nl() + self.description))
-        parts.append(
-            (Text, f"{nl()}nodeOperatorId: {self.node_operator_id}{nl(1)}Source: {source_id}")
-        )
+        operator_line = node_operator_line(self.node_operator_id, node_operator_name)
+        parts.append((Text, f"{nl()}{operator_line}{nl(1)}Source: {source_id}"))
         return split_telegram_markdown(parts)
 
 

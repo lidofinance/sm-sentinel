@@ -129,7 +129,7 @@ class CuratedModuleAdapter(BaseModuleAdapter):
         )
         self.curated_addresses = addresses
         self.curated_contract_abis = contract_abis
-        self._node_operator_label_cache: dict[int, str] = {}
+        self._node_operator_names: dict[int, str | None] = {}
 
     @staticmethod
     def contract_abis_for(addresses: ContractAddresses) -> CuratedContractABIs:
@@ -195,13 +195,15 @@ class CuratedModuleAdapter(BaseModuleAdapter):
         return set(CURATED_SIDE_EFFECT_EVENTS)
 
     async def node_operator_label(self, operator_id: int) -> str:
-        cached = self._node_operator_label_cache.get(operator_id)
-        if cached is not None:
-            return cached
+        if operator_id not in self._node_operator_names:
+            async with self.chain:
+                await self._cache_node_operator_name(operator_id)
+        return self._format_node_operator_label(
+            operator_id, self.cached_node_operator_name(operator_id)
+        )
 
-        async with self.chain:
-            label = await self._fetch_node_operator_label(operator_id)
-        return label
+    def cached_node_operator_name(self, operator_id: int) -> str | None:
+        return self._node_operator_names.get(operator_id)
 
     async def node_operator_options(self) -> tuple[NodeOperatorOption, ...]:
         if self._node_operators_count_cache is None:
@@ -211,19 +213,18 @@ class CuratedModuleAdapter(BaseModuleAdapter):
         missing_label_ids = [
             node_operator_id
             for node_operator_id in range(self._node_operators_count_cache)
-            if node_operator_id not in self._node_operator_label_cache
+            if node_operator_id not in self._node_operator_names
         ]
         if missing_label_ids:
             async with self.chain:
                 for node_operator_id in missing_label_ids:
-                    await self._fetch_node_operator_label(node_operator_id)
+                    await self._cache_node_operator_name(node_operator_id)
 
         return tuple(
             NodeOperatorOption(
                 id=node_operator_id,
-                label=self._node_operator_label_cache.get(
-                    node_operator_id,
-                    self._format_node_operator_label(node_operator_id, None),
+                label=self._format_node_operator_label(
+                    node_operator_id, self.cached_node_operator_name(node_operator_id)
                 ),
             )
             for node_operator_id in range(self._node_operators_count_cache)
@@ -234,13 +235,11 @@ class CuratedModuleAdapter(BaseModuleAdapter):
         await self.node_operator_options()
 
     def remember_node_operator_label(self, operator_id: int, name: str | None) -> None:
-        label = self._format_node_operator_label(operator_id, name)
-        self._node_operator_label_cache[operator_id] = label
+        self._node_operator_names[operator_id] = name
 
-    async def _fetch_node_operator_label(self, operator_id: int) -> str:
-        cached = self._node_operator_label_cache.get(operator_id)
-        if cached is not None:
-            return cached
+    async def _cache_node_operator_name(self, operator_id: int) -> None:
+        if operator_id in self._node_operator_names:
+            return
 
         try:
             metadata = await self.contracts.meta_registry.functions.getOperatorMetadata(
@@ -252,12 +251,9 @@ class CuratedModuleAdapter(BaseModuleAdapter):
                 extra={"node_operator_id": operator_id},
                 exc_info=True,
             )
-            return self._format_node_operator_label(operator_id, None)
+            return
 
-        name = read_field(metadata, "name", 0) or None
-        label = self._format_node_operator_label(operator_id, name)
-        self._node_operator_label_cache[operator_id] = label
-        return label
+        self.remember_node_operator_label(operator_id, read_field(metadata, "name", 0) or None)
 
     @staticmethod
     def _format_node_operator_label(operator_id: int, name: str | None) -> str:

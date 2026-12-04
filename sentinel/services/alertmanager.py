@@ -141,7 +141,12 @@ class AlertmanagerDeliveryService:
                 recipients = subscribers - disabled_recipients
                 if not recipients:
                     continue
-                messages = alert.messages(source_id=source_id)
+                messages = alert.messages(
+                    source_id=source_id,
+                    node_operator_name=self._module_adapter.cached_node_operator_name(
+                        int(alert.node_operator_id)
+                    ),
+                )
                 for chat_id in sorted(recipients):
                     deliveries.extend(
                         (alert.node_operator_id, chat_id, message) for message in messages
