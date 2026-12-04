@@ -28,19 +28,32 @@ class ExplorerLinks:
     beaconchain_url: str | None
 
     def block(self, number: int) -> str:
-        if not self.etherscan_url:
-            raise RuntimeError("ETHERSCAN_URL must be configured")
-        return f"{self.etherscan_url}/block/{number}"
+        return self._execution_link("block", number)
 
     def transaction(self, tx_hash: str) -> str:
+        return self._execution_link("tx", tx_hash)
+
+    def address(self, address: str) -> str:
+        return self._execution_link("address", address)
+
+    def epoch(self, number: int) -> str:
+        return self._consensus_link("epoch", number)
+
+    def slot(self, number: int) -> str:
+        return self._consensus_link("slot", number)
+
+    def validator(self, pubkey: str | int) -> str:
+        return self._consensus_link("validator", pubkey)
+
+    def _execution_link(self, page: str, identifier: str | int) -> str:
         if not self.etherscan_url:
             raise RuntimeError("ETHERSCAN_URL must be configured")
-        return f"{self.etherscan_url}/tx/{tx_hash}"
+        return f"{self.etherscan_url.rstrip('/')}/{page}/{identifier}"
 
-    def validator(self, pubkey: str) -> str:
+    def _consensus_link(self, page: str, identifier: str | int) -> str:
         if not self.beaconchain_url:
             raise RuntimeError("BEACONCHAIN_URL must be configured")
-        return f"{self.beaconchain_url}/validator/{pubkey}"
+        return f"{self.beaconchain_url.rstrip('/')}/{page}/{identifier}"
 
 
 def _parse_deposit_digest_time(raw: str) -> time:

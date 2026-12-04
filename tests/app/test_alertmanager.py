@@ -21,6 +21,7 @@ from sentinel.alertmanager_auth import AlertmanagerSource
 from sentinel.app.storage import BotStorage
 from sentinel.app.health import HealthState
 from sentinel.app.logging import JsonFormatter
+from sentinel.config import ExplorerLinks
 from sentinel.services.alertmanager import AlertmanagerDeliveryService
 
 KEY_EVM = "a" * 43
@@ -87,6 +88,7 @@ async def receiver(
         database=database,
         resolve_chats=lambda operator_id: storage.resolve_target_chats({operator_id}),
         send_message=sender,
+        explorers=ExplorerLinks(None, "https://beacon.example"),
     )
     server = AlertmanagerWebhookServer(
         metrics=metrics,
@@ -222,6 +224,19 @@ async def test_http_batch_renders_cached_operator_name_and_falls_back_to_id(
         (200, "nodeOperatorId: 7"),
         (300, "nodeOperatorId: 7"),
     ]
+
+
+async def test_http_delivery_includes_epoch_link_from_evm_footer(receiver, payload):
+    payload["alerts"][0]["annotations"]["footer_text"] = "Epoch • 240"
+
+    response = await receiver.client.post("/webhooks/alertmanager", json=payload)
+
+    assert response.status == HTTPStatus.ACCEPTED
+    await receiver.wait_for_messages(2)
+    assert all(
+        "[Epoch 240](https://beacon.example/epoch/240)" in call.args[1]
+        for call in receiver.sender.await_args_list
+    )
 
 
 async def test_receiver_shutdown_does_not_close_shared_database(receiver):
