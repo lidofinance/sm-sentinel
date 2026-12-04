@@ -157,9 +157,11 @@ An HTTP `202` acknowledges that Sentinel processed the batch. The response repor
 Sentinel accepted it as new and how many alerts it received. Sentinel accepts a new batch
 even when it has no eligible recipients. Telegram delivery runs asynchronously.
 
-In a private chat, open `/start` → **Alertmanager alerts** and tap a source to turn its
-alerts off or on across your operator subscriptions. Sources are enabled by default. Each
-change is committed to `FILESTORAGE_PATH/sentinel.sqlite3` before the bot refreshes the menu.
+In a private chat, group, or supergroup, open `/start` → **Alertmanager alerts** and tap a source
+to turn its alerts off or on across the chat's operator subscriptions. Any group member can change
+the group's settings. The bot posts each change in the same group or forum topic with the source,
+its new state, and the member who changed it. Sources are enabled by default. The bot saves each
+change in `FILESTORAGE_PATH/sentinel.sqlite3` before posting it and refreshing the menu.
 The bot checks the setting when queuing alerts and again immediately before sending.
 
 Pending messages survive restarts and cancellation;
@@ -172,7 +174,7 @@ such as a temporarily unavailable database, are logged and retried with a backof
 accepts a message but before its acknowledgement is stored can produce a duplicate.
 Keep the persistence directory mounted, and run one bot process per directory. The shared
 database identity binds all persisted state, including the outbox, to the instance's chain
-and module. Telegram chat migration updates subscriptions and all pending deliveries,
+and module. Telegram chat migration moves subscriptions, Alertmanager preferences, and pending deliveries,
 whether discovered through a migration update or `ChatMigrated` during sending.
 Queue ordering is preserved; a result from an in-flight send to the old chat cannot delete
 a delivery already moved to the new chat.
@@ -226,7 +228,7 @@ and chain/module runtime identity. Startup checks existing database ownership be
 Alembic. Schema upgrades and initial identity binding share one transaction, including when
 the webhook receiver is disabled. Repositories receive a session and use namespaced tables.
 Alertmanager uses `alertmanager_requests` and `alertmanager_deliveries` for its outbox, and
-`alertmanager_disabled_sources` for opt-outs keyed by Telegram user ID and source ID.
+`alertmanager_disabled_sources` for opt-outs keyed by Telegram chat ID and source ID.
 A repository that stores Telegram chat IDs
 subclasses `ChatScopedRepository` and is registered with `ChatMigrationService` in bootstrap,
 so chat migrations move its rows in the same transaction as the journal entry.

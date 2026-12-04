@@ -9,7 +9,7 @@ from telegram import LinkPreviewOptions
 from telegram.constants import ParseMode
 from telegram.ext import AIORateLimiter, ApplicationBuilder, ContextTypes
 from sentinel.app.alertmanager import AlertmanagerWebhookServer
-from sentinel.app.alertmanager_storage import AlertmanagerOutbox
+from sentinel.app.alertmanager_storage import AlertmanagerOutbox, AlertmanagerPreferences
 from sentinel.app.application import SentinelApplication
 from sentinel.app.build_info import application_user_agent
 from sentinel.app.contracts import discover_contract_addresses, log_discovered_addresses
@@ -245,7 +245,7 @@ async def create_runtime() -> BotRuntime:
         )
         database = SentinelDatabase(storage_path / "sentinel.sqlite3", runtime_identity)
         chat_migrations = ChatMigrationService(
-            application, database, repositories=(AlertmanagerOutbox,)
+            application, database, repositories=(AlertmanagerOutbox, AlertmanagerPreferences)
         )
         alertmanager_service = AlertmanagerDeliveryService(
             metrics=DEFAULT_METRICS.alertmanager,
