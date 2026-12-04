@@ -131,9 +131,7 @@ change between evaluations while the alert keeps its existing label identity.
 | `address` | Account or contract on `ETHERSCAN_URL` |
 
 Use unsigned decimal values for numbers and fixed-length hex for hashes, pubkeys, and addresses.
-Sentinel skips invalid values and links whose explorer is unconfigured. For Ethereum Validators
-Monitoring, `annotations.footer_text` in the exact form `Epoch • 450000` also supplies an epoch
-when a valid structured `epoch` is unavailable.
+Sentinel skips invalid values and links whose explorer is unconfigured.
 
 Example Alertmanager configuration for one network/module (adapt the URL and existing routes):
 

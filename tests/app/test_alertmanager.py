@@ -226,8 +226,8 @@ async def test_http_batch_renders_cached_operator_name_and_falls_back_to_id(
     ]
 
 
-async def test_http_delivery_includes_epoch_link_from_evm_footer(receiver, payload):
-    payload["alerts"][0]["annotations"]["footer_text"] = "Epoch • 240"
+async def test_http_delivery_includes_link_from_epoch_annotation(receiver, payload):
+    payload["alerts"][0]["annotations"]["epoch"] = "240"
 
     response = await receiver.client.post("/webhooks/alertmanager", json=payload)
 

@@ -177,7 +177,7 @@ def test_footer_links_use_annotations_and_configured_network(alertmanager_payloa
     assert "](https://" not in alert.messages(source_id="evm")[0]
 
 
-def test_footer_uses_evm_epoch_and_pubkey_and_ignores_invalid_references(alertmanager_payload):
+def test_footer_uses_pubkey_and_ignores_invalid_or_unrecognized_references(alertmanager_payload):
     pubkey = "ab" * 48
     payload = alertmanager_payload()
     payload["alerts"][0]["annotations"].update(
@@ -194,7 +194,7 @@ def test_footer_uses_evm_epoch_and_pubkey_and_ignores_invalid_references(alertma
     (message,) = alert.messages(source_id="evm", explorers=explorers)
 
     assert message.splitlines()[-3:] == [
-        "[Epoch 42](https://beacon.example/epoch/42)",
+        "nodeOperatorId: 42",
         f"[Validator 0xabababab…ababab](https://beacon.example/validator/0x{pubkey})",
         "Source: evm",
     ]

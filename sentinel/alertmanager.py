@@ -136,14 +136,8 @@ class AlertReferences:
 
     @classmethod
     def from_annotations(cls, annotations: dict[str, str]) -> "AlertReferences":
-        epoch = _reference_number(annotations.get("epoch", ""))
-        if epoch is None:
-            # Ethereum Validators Monitoring also publishes this Discord footer annotation.
-            footer = re.fullmatch(r"Epoch • ([0-9]{1,20})", annotations.get("footer_text", ""))
-            if footer:
-                epoch = _reference_number(footer[1])
         return cls(
-            epoch=epoch,
+            epoch=_reference_number(annotations.get("epoch", "")),
             slot=_reference_number(annotations.get("slot", "")),
             validator_index=_reference_number(annotations.get("validator_index", "")),
             validator_pubkey=_reference_hex(annotations.get("validator_pubkey", ""), 96),
