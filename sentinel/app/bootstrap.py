@@ -251,6 +251,7 @@ async def create_runtime() -> BotRuntime:
             metrics=DEFAULT_METRICS.alertmanager,
             source_ids=frozenset(source.source_id for source in cfg.alertmanager_webhook_sources),
             chain_id=chain_id,
+            explorers=cfg.explorers,
             module_adapter=module_adapter,
             database=database,
             chat_migrations=chat_migrations,

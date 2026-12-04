@@ -1,19 +1,22 @@
 """Alertmanager's webhook format with Sentinel's fixed operator routing labels."""
 
-from collections.abc import Sequence
+import re
+from collections.abc import Callable, Iterator, Sequence
 from dataclasses import dataclass
 from enum import StrEnum
+from functools import partial
 from typing import Annotated, Literal, TypeAlias
 
 from pydantic import BaseModel, BeforeValidator, ConfigDict, Field, ValidationError, field_validator
 
-from sentinel.modules.formatting import Bold, Text, markdown, nl, node_operator_line
+from sentinel.config import ExplorerLinks
+from sentinel.modules.formatting import Bold, Text, TextLink, markdown, nl, node_operator_line
 
 MAX_ALERTS_PER_REQUEST = 1000
 TELEGRAM_MESSAGE_UNITS = 4000
 
 # Plain text with the MarkdownV2 node that renders it.
-StyledText: TypeAlias = tuple[type[Text], str]
+StyledText: TypeAlias = tuple[Callable[[str], Text], str]
 
 
 class InvalidAlertmanagerWebhook(ValueError):
@@ -102,6 +105,75 @@ class AlertmanagerWebhook(BaseModel):
         return 0
 
 
+def _reference_number(value: str) -> int | None:
+    if re.fullmatch(r"[0-9]{1,20}", value):
+        number = int(value)
+        if number < 2**64:
+            return number
+    return None
+
+
+def _reference_hex(value: str, digits: int) -> str | None:
+    value = value.removeprefix("0x")
+    if len(value) == digits and re.fullmatch(r"[0-9a-fA-F]+", value):
+        return f"0x{value}"
+    return None
+
+
+def _short_hex(value: str) -> str:
+    return f"{value[:10]}…{value[-6:]}"
+
+
+@dataclass(frozen=True, slots=True)
+class AlertReferences:
+    epoch: int | None = None
+    slot: int | None = None
+    validator_index: int | None = None
+    validator_pubkey: str | None = None
+    block_number: int | None = None
+    tx_hash: str | None = None
+    address: str | None = None
+
+    @classmethod
+    def from_annotations(cls, annotations: dict[str, str]) -> "AlertReferences":
+        epoch = _reference_number(annotations.get("epoch", ""))
+        if epoch is None:
+            # Ethereum Validators Monitoring also publishes this Discord footer annotation.
+            footer = re.fullmatch(r"Epoch • ([0-9]{1,20})", annotations.get("footer_text", ""))
+            if footer:
+                epoch = _reference_number(footer[1])
+        return cls(
+            epoch=epoch,
+            slot=_reference_number(annotations.get("slot", "")),
+            validator_index=_reference_number(annotations.get("validator_index", "")),
+            validator_pubkey=_reference_hex(annotations.get("validator_pubkey", ""), 96),
+            block_number=_reference_number(annotations.get("block_number", "")),
+            tx_hash=_reference_hex(annotations.get("tx_hash", ""), 64),
+            address=_reference_hex(annotations.get("address", ""), 40),
+        )
+
+    def links(self, explorers: ExplorerLinks) -> Iterator[tuple[str, str]]:
+        if explorers.beaconchain_url:
+            if self.epoch is not None:
+                yield f"Epoch {self.epoch}", explorers.epoch(self.epoch)
+            if self.slot is not None:
+                yield f"Slot {self.slot}", explorers.slot(self.slot)
+            if self.validator_index is not None:
+                yield f"Validator {self.validator_index}", explorers.validator(self.validator_index)
+            elif self.validator_pubkey:
+                yield (
+                    f"Validator {_short_hex(self.validator_pubkey)}",
+                    explorers.validator(self.validator_pubkey),
+                )
+        if explorers.etherscan_url:
+            if self.block_number is not None:
+                yield f"Block {self.block_number}", explorers.block(self.block_number)
+            if self.tx_hash:
+                yield f"Transaction {_short_hex(self.tx_hash)}", explorers.transaction(self.tx_hash)
+            if self.address:
+                yield f"Address {_short_hex(self.address)}", explorers.address(self.address)
+
+
 @dataclass(frozen=True, slots=True)
 class OperatorAlert:
     chain_id: int
@@ -111,13 +183,20 @@ class OperatorAlert:
     status: AlertStatus
     title: str
     description: str
+    references: AlertReferences = AlertReferences()
 
     @property
     def heading(self) -> str:
         """The `title` annotation, or `alertname` when the source does not provide one."""
         return self.title if self.title.strip() else self.name
 
-    def messages(self, *, source_id: str, node_operator_name: str | None = None) -> tuple[str, ...]:
+    def messages(
+        self,
+        *,
+        source_id: str,
+        node_operator_name: str | None = None,
+        explorers: ExplorerLinks = ExplorerLinks(None, None),
+    ) -> tuple[str, ...]:
         """Render MarkdownV2 messages in the bot's notification style.
 
         Labels and annotations are escaped, so their markup is shown literally.
@@ -132,7 +211,10 @@ class OperatorAlert:
         if self.description:
             parts.append((Text, nl() + self.description))
         operator_line = node_operator_line(self.node_operator_id, node_operator_name)
-        parts.append((Text, f"{nl()}{operator_line}{nl(1)}Source: {source_id}"))
+        parts.append((Text, f"{nl()}{operator_line}"))
+        for label, url in self.references.links(explorers):
+            parts.extend(((Text, nl(1)), (partial(TextLink, url=url), label)))
+        parts.append((Text, f"{nl(1)}Source: {source_id}"))
         return split_telegram_markdown(parts)
 
 
@@ -157,6 +239,7 @@ def parse_alertmanager_webhook(payload: object) -> tuple[OperatorAlert, ...]:
                 status=alert.status,
                 title=alert.annotations.get("title", ""),
                 description=alert.annotations.get("description", ""),
+                references=AlertReferences.from_annotations(alert.annotations),
             )
         )
     return tuple(result)

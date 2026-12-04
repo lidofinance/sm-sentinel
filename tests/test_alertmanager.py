@@ -11,6 +11,8 @@ from sentinel.alertmanager import (
     parse_alertmanager_webhook,
     split_telegram_markdown,
 )
+from sentinel.app.telegram_text import TelegramText, utf16_length
+from sentinel.config import ExplorerLinks
 from sentinel.modules.formatting import Bold, Text
 
 
@@ -134,6 +136,90 @@ def test_message_uses_bot_notification_style(alertmanager_payload):
     )
 
 
+def test_footer_links_use_annotations_and_configured_network(alertmanager_payload):
+    tx_hash = "0x" + "a1" * 32
+    address = "0x" + "Ac" * 20
+    payload = alertmanager_payload(
+        epoch="99",
+        slot="111",
+        validator_index="7",
+        block_number="333",
+        tx_hash=tx_hash,
+        address=address,
+    )
+    explorers = ExplorerLinks("https://exec.example/", "https://beacon.example/")
+    alert_with_labels_only = parse_alertmanager_webhook(payload)[0]
+    assert alert_with_labels_only.messages(source_id="evm", explorers=explorers) == (
+        alert_with_labels_only.messages(source_id="evm")
+    )
+
+    payload["alerts"][0]["annotations"].update(
+        epoch="100",
+        slot="00123",
+        validator_index="0",
+        validator_pubkey="ab" * 48,
+        block_number="456",
+        tx_hash=tx_hash,
+        address=address,
+    )
+    alert = parse_alertmanager_webhook(payload)[0]
+    (message,) = alert.messages(source_id="evm", explorers=explorers)
+
+    assert message.splitlines()[-7:] == [
+        "[Epoch 100](https://beacon.example/epoch/100)",
+        "[Slot 123](https://beacon.example/slot/123)",
+        "[Validator 0](https://beacon.example/validator/0)",
+        "[Block 456](https://exec.example/block/456)",
+        f"[Transaction 0xa1a1a1a1…a1a1a1](https://exec.example/tx/{tx_hash})",
+        f"[Address 0xAcAcAcAc…AcAcAc](https://exec.example/address/{address})",
+        "Source: evm",
+    ]
+    assert "](https://" not in alert.messages(source_id="evm")[0]
+
+
+def test_footer_uses_evm_epoch_and_pubkey_and_ignores_invalid_references(alertmanager_payload):
+    pubkey = "ab" * 48
+    payload = alertmanager_payload()
+    payload["alerts"][0]["annotations"].update(
+        footer_text="Epoch • 42",
+        address="https://other.example/address",
+        block_number="4.2",
+        slot=str(2**64),
+        validator_index="-1",
+        validator_pubkey=pubkey,
+        tx_hash="0xff",
+    )
+    alert = parse_alertmanager_webhook(payload)[0]
+    explorers = ExplorerLinks("https://exec.example", "https://beacon.example")
+    (message,) = alert.messages(source_id="evm", explorers=explorers)
+
+    assert message.splitlines()[-3:] == [
+        "[Epoch 42](https://beacon.example/epoch/42)",
+        f"[Validator 0xabababab…ababab](https://beacon.example/validator/0x{pubkey})",
+        "Source: evm",
+    ]
+
+
+def test_footer_links_keep_valid_markdown_across_message_boundary(alertmanager_payload):
+    payload = alertmanager_payload()
+    annotations = payload["alerts"][0]["annotations"]
+    title = annotations["title"]
+    lead = f"🚨 {title}\n\n\n\nnodeOperatorId: 42\n"
+    annotations.update(epoch="42", description="a" * (3998 - utf16_length(lead)))
+    alert = parse_alertmanager_webhook(payload)[0]
+    messages = alert.messages(
+        source_id="evm", explorers=ExplorerLinks(None, "https://beacon.example")
+    )
+
+    assert len(messages) == 2
+    chunks = [TelegramText.from_markdown_v2(message) for message in messages]
+    assert all(utf16_length(chunk.text) <= 4000 for chunk in chunks)
+    assert "Epoch 42\nSource: evm" in "".join(chunk.text for chunk in chunks)
+    assert {entity.url for chunk in chunks for entity in chunk.entities if entity.url} == {
+        "https://beacon.example/epoch/42"
+    }
+
+
 @pytest.mark.parametrize("title", [None, "", "  "])
 def test_missing_title_falls_back_to_alertname(alertmanager_payload, title):
     payload = alertmanager_payload()
@@ -147,7 +233,7 @@ def test_missing_title_falls_back_to_alertname(alertmanager_payload, title):
     assert alert.messages(source_id="evm")[0].startswith("🚨 *MissedAttestations*\n\n30 validators")
 
 
-def test_only_title_and_description_annotations_are_forwarded(alertmanager_payload):
+def test_summary_annotation_is_not_forwarded(alertmanager_payload):
     payload = alertmanager_payload()
     payload["alerts"][0]["annotations"]["summary"] = "Not forwarded"
     alert = parse_alertmanager_webhook(payload)[0]

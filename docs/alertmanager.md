@@ -91,7 +91,8 @@ For example, the relevant fields of a webhook are:
       },
       "annotations": {
         "title": "Missed attestations",
-        "description": "30 validators missed attestations in the last 3 epochs"
+        "description": "30 validators missed attestations in the last 3 epochs",
+        "epoch": "450000"
       }
     }
   ]
@@ -107,16 +108,32 @@ as on-chain notifications:
 30 validators missed attestations in the last 3 epochs
 
 nodeOperatorId: 42
+Epoch 450000
 Source: evm
 ```
 
 The bold first line is `annotations.title`, or `alertname` when the title is missing or blank.
-`annotations.description` is the message body; other annotations such as `summary` are not
-forwarded. The footer has the Node Operator ID and the authenticated publisher ID. Labels and
-annotations are escaped for Telegram MarkdownV2, so any HTML/Markdown in them is shown
-literally. Group annotations are not forwarded. Long text is split to fit Telegram's message
+`annotations.description` is the message body. The footer has the Node Operator ID, links to
+relevant explorer pages, and the authenticated publisher ID. Displayed text is escaped for
+Telegram MarkdownV2. Group annotations are not forwarded. Long text is split to fit Telegram's message
 limit. A `resolved` alert gets
 `ℹ️` and a `(resolved)` suffix: this is the source's status, not proof of operator recovery.
+
+Send optional reference values as strings in each alert's `annotations`. This lets the values
+change between evaluations while the alert keeps its existing label identity.
+
+| Field | Explorer page |
+| --- | --- |
+| `epoch`, `slot` | Epoch or slot on `BEACONCHAIN_URL` |
+| `validator_index` or `validator_pubkey` | Validator on `BEACONCHAIN_URL` (index takes precedence) |
+| `block_number` | Execution block on `ETHERSCAN_URL` |
+| `tx_hash` | Transaction on `ETHERSCAN_URL` |
+| `address` | Account or contract on `ETHERSCAN_URL` |
+
+Use unsigned decimal values for numbers and fixed-length hex for hashes, pubkeys, and addresses.
+Sentinel skips invalid values and links whose explorer is unconfigured. For Ethereum Validators
+Monitoring, `annotations.footer_text` in the exact form `Epoch • 450000` also supplies an epoch
+when a valid structured `epoch` is unavailable.
 
 Example Alertmanager configuration for one network/module (adapt the URL and existing routes):
 
