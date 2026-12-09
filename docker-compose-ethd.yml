@@ -1,10 +1,8 @@
 services:
   csm-sentinel:
-    build: .
-    env_file: .env
-    volumes:
-      - csm-sentinel-persistence:/app/.storage
-    restart: unless-stopped
+    extends:
+      file: docker-compose.yml
+      service: csm-sentinel
     environment:
       WEB3_SOCKET_PROVIDERS: "ws://execution:8546"
 

@@ -16,12 +16,9 @@ permissions:
 
 jobs:
   build-and-push:
-    uses: lidofinance/actions/.github/workflows/k8s-build-push-harbor.yml@c7b5b6c5d8013046347d728d748fa741eb214e28
+    uses: lidofinance/actions/.github/workflows/k8s-build-push-harbor.yml@8c56666a3e4b5639eb33c04fa34834fa30298b01
     with:
-      tag: staging
-      registry: registry.staging.k8s-staging.org
-      registry_username: ${{ vars.REGISTRY_USERNAME }}
-      image: team-csm/sm-sentinel
-      environment: harbor_stage_release
-    secrets:
-      registry_token: ${{ secrets.HARBOR_STAGE_TOKEN }}
+      target: staging
+      harbor_project: team-csm
+      image: sm-sentinel
+    secrets: inherit
