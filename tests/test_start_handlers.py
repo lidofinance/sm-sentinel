@@ -2,6 +2,7 @@ from asyncio import Lock
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
+import pytest
 from telegram import CallbackQuery, Update, User
 from telegram.ext import ApplicationBuilder, ContextTypes, ExtBot
 
@@ -18,6 +19,8 @@ from sentinel.handlers.start import (
     _followed_operator_options,
     _parse_node_operator_ids,
 )
+from sentinel.app.storage import RuntimeIdentity
+from sentinel.module_types import ModuleType
 from sentinel.modules.base import NodeOperatorOption
 from sentinel.modules.curated.texts import CuratedTexts
 
@@ -54,6 +57,10 @@ class _FakeGenericContext:
 
 def test_parse_node_operator_ids_accepts_hashes_and_commas():
     assert _parse_node_operator_ids("#1, 2, #3, 2") == ["1", "2", "3"]
+
+
+def test_parse_node_operator_ids_merges_decimal_aliases():
+    assert _parse_node_operator_ids("#00042, ٤٢, 42, ٠٠") == ["42", "0"]
 
 
 def test_parse_node_operator_ids_rejects_empty_comma_items():
@@ -97,10 +104,18 @@ def test_operator_keyboard_uses_paginated_curated_options():
     assert keyboard[9][0].text == CuratedTexts.BUTTON_BACK
 
 
-async def test_private_chat_can_disable_and_reenable_an_alertmanager_source(
-    database_factory, monkeypatch
+@pytest.mark.parametrize(
+    "chat_type, chat_id, thread_id",
+    [("private", 100, None), ("group", -100, None), ("supergroup", -100200, 42)],
+)
+@pytest.mark.parametrize(
+    "module_type, initial, toggled",
+    [(ModuleType.COMMUNITY, "On", "Off"), (ModuleType.CURATED, "Off", "On")],
+)
+async def test_chat_members_can_toggle_an_alertmanager_source(
+    database_factory, monkeypatch, chat_type, chat_id, thread_id, module_type, initial, toggled
 ):
-    database = await database_factory()
+    database = await database_factory(identity=RuntimeIdentity(560048, "0x1234", module_type))
     send = AsyncMock()
     edit = AsyncMock()
     monkeypatch.setattr(ExtBot, "initialize", AsyncMock())
@@ -133,11 +148,13 @@ async def test_private_chat_can_disable_and_reenable_an_alertmanager_source(
     application.add_handler(build_conversation_handler())
     await application.initialize()
 
-    user = {"id": 100, "first_name": "Reader", "is_bot": False}
-
-    async def process_update(callback_data=None, *, private=True):
-        chat = {"id": 100, "type": "private"} if private else {"id": -100, "type": "group"}
+    async def process_update(callback_data=None, *, member_id=100):
+        user = {"id": member_id, "first_name": f"Reader_{member_id}", "is_bot": False}
+        chat = {"id": chat_id, "type": chat_type}
         message = {"message_id": 1, "date": 0, "chat": chat}
+        if thread_id is not None:
+            chat["is_forum"] = True
+            message.update(is_topic_message=True, message_thread_id=thread_id)
         if callback_data is None:
             message.update(
                 {
@@ -159,36 +176,60 @@ async def test_private_chat_can_disable_and_reenable_an_alertmanager_source(
             }
         await application.process_update(Update.de_json({"update_id": 1, **data}, application.bot))
 
+    another_member = 100 if chat_type == "private" else 200
+    third_member = 100 if chat_type == "private" else 300
     await process_update()
+    assert send.await_args.kwargs["message_thread_id"] == thread_id
     welcome_keyboard = send.await_args.kwargs["reply_markup"].inline_keyboard
+    send.reset_mock()
     settings_button = welcome_keyboard[1][0]
     assert settings_button.text == "Alertmanager alerts"
-    await process_update(settings_button.callback_data)
+    await process_update(settings_button.callback_data, member_id=another_member)
     keyboard = edit.await_args.kwargs["reply_markup"].inline_keyboard
-    assert keyboard[0][0].text == "On · monitor-0"
-    await process_update(keyboard[-2][-1].callback_data)
+    assert keyboard[0][0].text == f"{initial} · monitor-0"
+    await process_update(keyboard[-2][-1].callback_data, member_id=third_member)
     source_button = edit.await_args.kwargs["reply_markup"].inline_keyboard[0][0]
-    assert source_button.text == f"On · {long_id}"
+    assert source_button.text == f"{initial} · {long_id}"
     assert len(source_button.callback_data.encode()) <= 64
+    send.assert_not_awaited()
 
-    await process_update(source_button.callback_data)
-    await process_update(source_button.callback_data)
-    enable_button = edit.await_args.kwargs["reply_markup"].inline_keyboard[0][0]
-    assert enable_button.text == f"Off · {long_id}"
+    await process_update(source_button.callback_data, member_id=third_member)
+    await process_update(source_button.callback_data, member_id=another_member)
+    restore_button = edit.await_args.kwargs["reply_markup"].inline_keyboard[0][0]
+    assert restore_button.text == f"{toggled} · {long_id}"
     await database.close()
     await database.open()
     async with database.session() as session:
-        assert await AlertmanagerPreferences(session).disabled_sources(100) == {long_id}
+        assert await AlertmanagerPreferences(session).for_chat(chat_id) == {
+            long_id: toggled == "On"
+        }
 
-    await process_update(enable_button.callback_data)
+    await process_update(restore_button.callback_data, member_id=another_member)
+    await process_update(restore_button.callback_data, member_id=third_member)
     async with database.session() as session:
-        assert await AlertmanagerPreferences(session).disabled_sources(100) == set()
+        assert await AlertmanagerPreferences(session).for_chat(chat_id) == {
+            long_id: initial == "On"
+        }
 
-    await process_update(private=False)
-    group_keyboard = send.await_args.kwargs["reply_markup"].inline_keyboard
-    assert all(settings_button not in row for row in group_keyboard)
-    await process_update(settings_button.callback_data, private=False)
-    await process_update(source_button.callback_data, private=False)
-    async with database.session() as session:
-        assert await AlertmanagerPreferences(session).disabled_recipients(long_id) == set()
+    if chat_type == "private":
+        send.assert_not_awaited()
+    else:
+        assert [call.kwargs for call in send.await_args_list] == [
+            {
+                "chat_id": chat_id,
+                "message_thread_id": thread_id,
+                "parse_mode": "MarkdownV2",
+                "text": rf"Alertmanager · `{long_id}` alerts turned {toggled.lower()} for this chat by Reader\_300\.",
+            },
+            {
+                "chat_id": chat_id,
+                "message_thread_id": thread_id,
+                "parse_mode": "MarkdownV2",
+                "text": rf"Alertmanager · `{long_id}` alerts turned {initial.lower()} for this chat by Reader\_200\.",
+            },
+        ]
+
+    back_button = edit.await_args.kwargs["reply_markup"].inline_keyboard[-1][0]
+    await process_update(back_button.callback_data, member_id=third_member)
+    assert edit.await_args.kwargs["reply_markup"].inline_keyboard == welcome_keyboard
     await application.shutdown()

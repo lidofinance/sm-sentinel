@@ -12,7 +12,7 @@ from telegram.ext import ApplicationBuilder
 
 from sentinel.app.application import SentinelApplication
 from sentinel.app.context import BotContext
-from sentinel.app.alertmanager_storage import AlertmanagerOutbox
+from sentinel.app.alertmanager_storage import AlertmanagerOutbox, AlertmanagerPreferences
 from sentinel.app.database_models import AlertmanagerDeliveryRow, ChatMigrationRow
 from sentinel.app.storage import BotStorage, ChatStorage, create_persistence
 from sentinel.handlers.tracking import chat_migration
@@ -107,6 +107,35 @@ async def test_migration_preserves_whole_queue_and_subscription_routing(migrated
         (-200, "first"),
         (-200, "second"),
     ]
+
+
+async def test_group_opt_outs_survive_chat_migration_and_block_queued_delivery(migrated_chat):
+    state = migrated_chat
+    async with state.database.transaction() as session:
+        preferences = AlertmanagerPreferences(session)
+        await preferences.set_enabled(-100, "evm", enabled=False, default_enabled=True)
+        await preferences.set_enabled(-100, "shared", enabled=False, default_enabled=True)
+        await preferences.set_enabled(-100, "on", enabled=True, default_enabled=True)
+        await preferences.set_enabled(-100, "other", enabled=True, default_enabled=True)
+        await preferences.set_enabled(-200, "shared", enabled=False, default_enabled=True)
+        await preferences.set_enabled(-200, "other", enabled=False, default_enabled=True)
+
+    await state.migrations.migrate(-100, -200)
+    await state.migrations.migrate(-100, -200)
+
+    async with state.database.session() as session:
+        preferences = AlertmanagerPreferences(session)
+        assert await preferences.for_chat(-100) == {}
+        assert await preferences.for_chat(-200) == {
+            "evm": False,
+            "shared": False,
+            "other": False,
+            "on": True,
+        }
+    while await state.service.deliver_one():
+        pass
+    assert await pending(state.database) == []
+    state.sender.assert_not_awaited()
 
 
 @pytest.mark.parametrize(

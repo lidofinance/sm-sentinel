@@ -2,14 +2,13 @@
 
 from dataclasses import dataclass
 
-from sqlalchemy import delete, func, insert, select, update
+from sqlalchemy import delete, func, insert, literal, select, update
 from sqlalchemy.dialects.sqlite import insert as sqlite_insert
-from sqlalchemy.ext.asyncio import AsyncSession
 
 from sentinel.app.chat_migration import ChatScopedRepository
 from sentinel.app.database_models import (
     AlertmanagerDeliveryRow,
-    AlertmanagerDisabledSourceRow,
+    AlertmanagerPreferenceRow,
     AlertmanagerRequestRow,
 )
 
@@ -31,47 +30,55 @@ class PendingAlertDelivery:
     message: str
 
 
-class AlertmanagerPreferences:
-    """Opt-outs keyed by Telegram user ID and authenticated source ID."""
+class AlertmanagerPreferences(ChatScopedRepository):
+    """Explicit source settings keyed by Telegram chat and authenticated source."""
 
-    def __init__(self, session: AsyncSession) -> None:
-        self._session = session
-
-    async def disabled_sources(self, user_id: int) -> set[str]:
-        sources = await self._session.scalars(
-            select(AlertmanagerDisabledSourceRow.source_id).where(
-                AlertmanagerDisabledSourceRow.user_id == user_id
+    async def for_chat(self, chat_id: int) -> dict[str, bool]:
+        rows = await self._session.execute(
+            select(AlertmanagerPreferenceRow.source_id, AlertmanagerPreferenceRow.enabled).where(
+                AlertmanagerPreferenceRow.chat_id == chat_id
             )
         )
-        return set(sources)
+        return {source: enabled for source, enabled in rows}
 
-    async def disabled_recipients(self, source_id: str) -> set[int]:
-        users = await self._session.scalars(
-            select(AlertmanagerDisabledSourceRow.user_id).where(
-                AlertmanagerDisabledSourceRow.source_id == source_id
+    async def for_source(self, source_id: str) -> dict[int, bool]:
+        rows = await self._session.execute(
+            select(AlertmanagerPreferenceRow.chat_id, AlertmanagerPreferenceRow.enabled).where(
+                AlertmanagerPreferenceRow.source_id == source_id
             )
         )
-        return set(users)
+        return {chat: enabled for chat, enabled in rows}
 
-    async def is_disabled(self, user_id: int, source_id: str) -> bool:
-        return (
-            await self._session.get(AlertmanagerDisabledSourceRow, (user_id, source_id)) is not None
+    async def is_enabled(self, chat_id: int, source_id: str, *, default_enabled: bool) -> bool:
+        row = await self._session.get(AlertmanagerPreferenceRow, (chat_id, source_id))
+        return default_enabled if row is None else row.enabled
+
+    async def set_enabled(
+        self, chat_id: int, source_id: str, *, enabled: bool, default_enabled: bool
+    ) -> bool:
+        """Save the explicit choice and report whether the effective setting changed."""
+        row = await self._session.get(AlertmanagerPreferenceRow, (chat_id, source_id))
+        if row is None:
+            self._session.add(
+                AlertmanagerPreferenceRow(chat_id=chat_id, source_id=source_id, enabled=enabled)
+            )
+            return enabled != default_enabled
+        changed = enabled != row.enabled
+        row.enabled = enabled
+        return changed
+
+    async def migrate_chat_id(self, old_chat_id: int, new_chat_id: int) -> None:
+        prefs = AlertmanagerPreferenceRow
+        old_chat = prefs.chat_id == old_chat_id
+        await self._session.execute(
+            sqlite_insert(prefs)
+            .from_select(
+                [prefs.chat_id, prefs.source_id, prefs.enabled],
+                select(literal(new_chat_id), prefs.source_id, prefs.enabled).where(old_chat),
+            )
+            .on_conflict_do_nothing()
         )
-
-    async def set_enabled(self, user_id: int, source_id: str, *, enabled: bool) -> None:
-        if enabled:
-            await self._session.execute(
-                delete(AlertmanagerDisabledSourceRow).where(
-                    AlertmanagerDisabledSourceRow.user_id == user_id,
-                    AlertmanagerDisabledSourceRow.source_id == source_id,
-                )
-            )
-        else:
-            await self._session.execute(
-                sqlite_insert(AlertmanagerDisabledSourceRow)
-                .values(user_id=user_id, source_id=source_id)
-                .on_conflict_do_nothing()
-            )
+        await self._session.execute(delete(prefs).where(old_chat))
 
 
 class AlertmanagerOutbox(ChatScopedRepository):

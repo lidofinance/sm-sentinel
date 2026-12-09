@@ -26,12 +26,13 @@ class ChatMigrationRow(Base):
     new_chat_id: Mapped[int]
 
 
-class AlertmanagerDisabledSourceRow(Base):
-    __tablename__ = "alertmanager_disabled_sources"
-    __table_args__ = (Index("alertmanager_disabled_sources_source", "source_id", "user_id"),)
+class AlertmanagerPreferenceRow(Base):
+    __tablename__ = "alertmanager_preferences"
+    __table_args__ = (Index("alertmanager_preferences_source", "source_id", "chat_id"),)
 
-    user_id: Mapped[int] = mapped_column(primary_key=True)
+    chat_id: Mapped[int] = mapped_column(primary_key=True)
     source_id: Mapped[str] = mapped_column(primary_key=True)
+    enabled: Mapped[bool]
 
 
 class AlertmanagerRequestRow(Base):

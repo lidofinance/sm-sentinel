@@ -68,51 +68,28 @@ Application logs are emitted as one JSON object per line. The startup configurat
 only an explicit allowlist of non-secret settings; secret values, authorization headers, and RPC
 credentials are redacted from messages, structured fields, and exception tracebacks.
 
-Run SM Sentinel using Docker compose:
+Run the latest release with your configured `.env` and a volume for the bot's data.
 
 ```bash
-docker compose up -d
+docker run -d --name sm-sentinel --env-file .env \
+  -v sm-sentinel-persistent:/app/.storage \
+  ghcr.io/lidofinance/sm-sentinel:latest
 ```
 
-Or using Docker:
+To build and run your own checkout, sign in with a free Docker account and use Compose.
 
 ```bash
-docker build -t sm-sentinel .
-docker volume create sm-sentinel-persistent
-
-docker run -d --env-file=.env --name sm-sentinel -v sm-sentinel-persistent:/app/.storage sm-sentinel
+docker login dhi.io
+docker compose up --build -d
 ```
 
 ## Container images
 
-Public container images are published to GitHub Container Registry for this repository:
+Public images are available from GitHub Container Registry. Use `latest` for the
+current stable release or a version tag such as `1.2.3` to stay on a specific
+release. See the [available image tags](https://github.com/lidofinance/sm-sentinel/pkgs/container/sm-sentinel).
 
-```bash
-docker pull ghcr.io/lidofinance/sm-sentinel:latest
-```
-
-Release publishing is driven by pull request labels and a final GitHub release publication:
-
-- Label merged pull requests with `release:major`, `release:minor`, or `release:patch`.
-- Each merge to `main` prepares or refreshes a draft GitHub Release with a stable SemVer tag such as `v1.2.3`.
-- If multiple pull requests merge before publication, the pending draft release is refreshed to point at the latest merge commit and the highest required SemVer bump.
-- Review or edit the draft release notes, then use GitHub's **Publish release** button.
-- Publishing the release builds and pushes `ghcr.io/lidofinance/sm-sentinel:1.2.3`, `1.2`, `1`, and `latest`.
-
-The same `release:*` labels are used for both version bump selection and generated release note categories.
-Draft releases do not publish container images; only the explicit GitHub release publication does.
-
-Every image exposes its release version, Git branch, and commit as JSON at
-`http://<pod>:8080/build-info.json`.
-
-Kubernetes images are promoted through Harbor as follows:
-
-- merges into `develop` publish the mutable `dev` tag for testnet;
-- merges into `main` publish the mutable `staging` tag;
-- publishing a GitHub release publishes its immutable `vX.Y.Z` tag to production.
-
-Production releases remain manual: merge the promotion pull request from `develop`
-to `main`, verify staging, then publish the prepared draft GitHub release.
+A running instance reports its version, branch, and commit at `/build-info.json`.
 
 ## Local development
 

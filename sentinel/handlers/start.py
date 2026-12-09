@@ -1,21 +1,25 @@
+import logging
 from hashlib import blake2s
 from typing import TYPE_CHECKING
 
 from telegram import CallbackQuery, Chat, InlineKeyboardButton, InlineKeyboardMarkup, Update
 from telegram.constants import ParseMode
-from telegram.error import BadRequest
+from telegram.error import BadRequest, TelegramError
 
 from sentinel.app.alertmanager_storage import AlertmanagerPreferences
+from sentinel.app.storage import normalise_node_operator_id
 from sentinel.handlers.state import Callback, States
 from sentinel.handlers.tracking import add_user_if_required
 from sentinel.handlers.utils import is_admin, reply_with_markup
 from sentinel.modules.base import NodeOperatorOption
+from sentinel.modules.formatting import Code, markdown
 from sentinel.modules.texts import BotTexts
 
 if TYPE_CHECKING:
     from sentinel.app.context import BotContext
 
 
+logger = logging.getLogger(__name__)
 BUTTON_PAGE_SIZE = 8
 FOLLOW_OPERATOR_PREFIX = "follow_no:"
 FOLLOW_OPERATOR_PAGE_PREFIX = "follow_no_page:"
@@ -23,6 +27,12 @@ UNFOLLOW_OPERATOR_PREFIX = "unfollow_no:"
 UNFOLLOW_OPERATOR_PAGE_PREFIX = "unfollow_no_page:"
 ALERTMANAGER_SOURCE_PREFIX = "alertmanager_set:"
 ALERTMANAGER_PAGE_PREFIX = "alertmanager_page:"
+ALERTMANAGER_CHAT_TYPES = frozenset({Chat.PRIVATE, Chat.GROUP, Chat.SUPERGROUP})
+
+
+def _forum_thread_id(update: Update) -> int | None:
+    message = update.effective_message
+    return message.message_thread_id if message is not None and message.is_topic_message else None
 
 
 def _is_message_not_modified(exc: BadRequest) -> bool:
@@ -56,7 +66,7 @@ def _parse_node_operator_ids(raw_text: str) -> list[str]:
             node_operator_id = node_operator_id[1:].strip()
         if not node_operator_id:
             return []
-        ids.append(node_operator_id)
+        ids.append(normalise_node_operator_id(node_operator_id))
     return list(dict.fromkeys(ids))
 
 
@@ -72,7 +82,7 @@ def _sort_node_operator_ids(node_operator_ids: set[str]) -> list[str]:
                 0,
                 int(node_operator_id),
             )
-            if node_operator_id.isdigit()
+            if node_operator_id.isdecimal()
             else (1, node_operator_id)
         ),
     )
@@ -90,6 +100,7 @@ def _paginate_buttons(
     back_text: str,
     page_prefix: str,
     page: int = 0,
+    back_callback: Callback = Callback.BACK,
 ) -> InlineKeyboardMarkup:
     page_count = max(1, (len(buttons) + BUTTON_PAGE_SIZE - 1) // BUTTON_PAGE_SIZE)
     page = min(max(page, 0), page_count - 1)
@@ -106,7 +117,7 @@ def _paginate_buttons(
                 InlineKeyboardButton("Next", callback_data=f"{page_prefix}{page + 1}")
             )
         keyboard.append(navigation)
-    keyboard.append([InlineKeyboardButton(back_text, callback_data=Callback.BACK.value)])
+    keyboard.append([InlineKeyboardButton(back_text, callback_data=back_callback.value)])
     return InlineKeyboardMarkup(keyboard)
 
 
@@ -132,7 +143,7 @@ def _build_operator_keyboard(
 async def _format_following(context: "BotContext", node_operator_ids: set[str]) -> str:
     labels = []
     for node_operator_id in _sort_node_operator_ids(node_operator_ids):
-        if node_operator_id.isdigit():
+        if node_operator_id.isdecimal():
             labels.append(
                 await context.runtime.module_adapter.node_operator_label(int(node_operator_id))
             )
@@ -148,7 +159,7 @@ async def _followed_operator_options(
 ) -> tuple[NodeOperatorOption, ...]:
     options = []
     for node_operator_id in _sort_node_operator_ids(node_operator_ids):
-        if not node_operator_id.isdigit():
+        if not node_operator_id.isdecimal():
             continue
         numeric_id = int(node_operator_id)
         options.append(
@@ -216,8 +227,9 @@ async def _valid_node_operator_ids(
     valid_ids: list[str] = []
     invalid_ids: list[str] = []
     for node_operator_id in ids:
-        if node_operator_id.isdigit() and await context.runtime.module_adapter.is_valid_operator_id(
-            int(node_operator_id)
+        if (
+            node_operator_id.isdecimal()
+            and await context.runtime.module_adapter.is_valid_operator_id(int(node_operator_id))
         ):
             valid_ids.append(str(int(node_operator_id)))
         else:
@@ -226,7 +238,7 @@ async def _valid_node_operator_ids(
 
 
 async def _build_welcome(
-    context: "BotContext", user_id: int, *, private_chat: bool
+    context: "BotContext", user_id: int, *, chat_type: str
 ) -> tuple[str, InlineKeyboardMarkup]:
     texts = context.runtime.module_adapter.texts
     chat_storage = context.chat_storage()
@@ -244,7 +256,7 @@ async def _build_welcome(
             ),
         ],
     ]
-    if private_chat and context.runtime.config.alertmanager_webhook_sources:
+    if chat_type in ALERTMANAGER_CHAT_TYPES and context.runtime.config.alertmanager_webhook_sources:
         keyboard.append(
             [
                 InlineKeyboardButton(
@@ -273,13 +285,12 @@ async def start(update: Update, context: "BotContext") -> States:
     if user is None or chat is None:
         return States.WELCOME
 
-    text, reply_markup = await _build_welcome(
-        context, user.id, private_chat=chat.type == Chat.PRIVATE
-    )
+    text, reply_markup = await _build_welcome(context, user.id, chat_type=chat.type)
     await context.bot.send_message(
         chat_id=chat.id,
         text=text,
         reply_markup=reply_markup,
+        message_thread_id=_forum_thread_id(update),
     )
     return States.WELCOME
 
@@ -291,9 +302,7 @@ async def start_over(update: Update, context: "BotContext") -> States:
     if query is None or user is None or chat is None:
         return States.WELCOME
 
-    text, reply_markup = await _build_welcome(
-        context, user.id, private_chat=chat.type == Chat.PRIVATE
-    )
+    text, reply_markup = await _build_welcome(context, user.id, chat_type=chat.type)
     await _edit_message_text(
         query,
         text=text,
@@ -314,13 +323,16 @@ def _alertmanager_source_token(source_id: str) -> str:
 
 
 async def _render_alertmanager_settings(
-    query: CallbackQuery, context: "BotContext", user_id: int, source_ids: list[str], page: int
-) -> States:
-    async with context.runtime.database.session() as session:
-        disabled_sources = await AlertmanagerPreferences(session).disabled_sources(user_id)
+    query: CallbackQuery, context: "BotContext", chat_id: int, source_ids: list[str], page: int
+) -> None:
+    database = context.runtime.database
+    async with database.session() as session:
+        preferences = await AlertmanagerPreferences(session).for_chat(chat_id)
     buttons = []
     for source_id in source_ids:
-        enabled = source_id not in disabled_sources
+        enabled = preferences.get(
+            source_id, database.identity.module_type.alertmanager_enabled_by_default
+        )
         buttons.append(
             InlineKeyboardButton(
                 f"{'On' if enabled else 'Off'} · {source_id}",
@@ -335,52 +347,90 @@ async def _render_alertmanager_settings(
         back_text=context.runtime.module_adapter.texts.BUTTON_BACK,
         page_prefix=ALERTMANAGER_PAGE_PREFIX,
         page=page,
+        back_callback=Callback.ALERTMANAGER_BACK,
     )
     text = (
-        "Tap a source to turn its alerts on or off for all your subscriptions."
+        "Tap a source to turn its alerts on or off for all subscriptions in this chat."
         if buttons
         else "No Alertmanager sources are configured."
     )
     await _edit_message_text(query, text=text, reply_markup=markup)
-    return States.ALERTMANAGER_SETTINGS
 
 
-async def alertmanager_settings(update: Update, context: "BotContext") -> States | None:
+async def alertmanager_settings(update: Update, context: "BotContext") -> None:
     query = update.callback_query
     chat = update.effective_chat
-    if query is None or query.data is None or chat is None or chat.type != Chat.PRIVATE:
-        return None
+    if (
+        query is None
+        or query.data is None
+        or chat is None
+        or chat.type not in ALERTMANAGER_CHAT_TYPES
+    ):
+        return
     await query.answer()
     page = (
         0
         if query.data == Callback.ALERTMANAGER_SETTINGS.value
         else int(query.data.removeprefix(ALERTMANAGER_PAGE_PREFIX))
     )
-    return await _render_alertmanager_settings(
+    await _render_alertmanager_settings(
         query, context, chat.id, _alertmanager_source_ids(context), page
     )
 
 
-async def set_alertmanager_alerts(update: Update, context: "BotContext") -> States | None:
+async def set_alertmanager_alerts(update: Update, context: "BotContext") -> None:
     query = update.callback_query
     chat = update.effective_chat
-    if query is None or query.data is None or chat is None or chat.type != Chat.PRIVATE:
-        return None
+    if (
+        query is None
+        or query.data is None
+        or chat is None
+        or chat.type not in ALERTMANAGER_CHAT_TYPES
+    ):
+        return
 
-    token, enabled = query.data.removeprefix(ALERTMANAGER_SOURCE_PREFIX).split(":")
+    await query.answer()
+    token, requested_state = query.data.removeprefix(ALERTMANAGER_SOURCE_PREFIX).split(":")
+    enabled = requested_state == "1"
     source_ids = _alertmanager_source_ids(context)
     page = 0
     for index, source_id in enumerate(source_ids):
-        if _alertmanager_source_token(source_id) == token:
-            async with context.runtime.chat_migrations.state_lock:
-                async with context.runtime.database.transaction() as session:
-                    await AlertmanagerPreferences(session).set_enabled(
-                        chat.id, source_id, enabled=enabled == "1"
-                    )
-            page = index // BUTTON_PAGE_SIZE
-            break
-    await query.answer()
-    return await _render_alertmanager_settings(query, context, chat.id, source_ids, page)
+        if _alertmanager_source_token(source_id) != token:
+            continue
+        async with context.runtime.chat_migrations.state_lock:
+            database = context.runtime.database
+            async with database.transaction() as session:
+                changed = await AlertmanagerPreferences(session).set_enabled(
+                    chat.id,
+                    source_id,
+                    enabled=enabled,
+                    default_enabled=database.identity.module_type.alertmanager_enabled_by_default,
+                )
+        if changed and chat.type != Chat.PRIVATE:
+            state = "on" if enabled else "off"
+            try:
+                await context.bot.send_message(
+                    chat_id=chat.id,
+                    text=markdown(
+                        "Alertmanager · ",
+                        Code(source_id),
+                        f" alerts turned {state} for this chat by {query.from_user.full_name}.",
+                    ),
+                    parse_mode=ParseMode.MARKDOWN_V2,
+                    message_thread_id=_forum_thread_id(update),
+                )
+            except TelegramError as exc:
+                logger.warning(
+                    "Unable to announce Alertmanager preference change",
+                    extra={
+                        "chat_id": chat.id,
+                        "source_id": source_id,
+                        "error_type": type(exc).__name__,
+                    },
+                )
+        page = index // BUTTON_PAGE_SIZE
+        break
+    await _render_alertmanager_settings(query, context, chat.id, source_ids, page)
 
 
 async def follow_node_operator(update: Update, context: "BotContext") -> States:
@@ -460,6 +510,7 @@ async def follow_node_operator_button(update: Update, context: "BotContext") -> 
     node_operator_id = query.data.removeprefix(FOLLOW_OPERATOR_PREFIX)
     valid_ids, invalid_ids = await _valid_node_operator_ids(context, [node_operator_id])
     if valid_ids and not invalid_ids:
+        node_operator_id = valid_ids[0]
         chat_storage = context.chat_storage()
         context.bot_storage.node_operator_chats.subscribe(node_operator_id, effective_chat.id)
         chat_storage.node_operators.follow(node_operator_id)
@@ -512,7 +563,7 @@ async def unfollow_node_operator_message(update: Update, context: "BotContext") 
     missing_ids = [
         node_operator_id
         for node_operator_id in node_operator_ids
-        if not node_operator_id.isdigit() or node_operator_id not in followed_ids
+        if not node_operator_id.isdecimal() or node_operator_id not in followed_ids
     ]
 
     if node_operator_ids and not missing_ids:
@@ -562,7 +613,7 @@ async def unfollow_node_operator_button(update: Update, context: "BotContext") -
     await query.answer()
 
     texts = context.runtime.module_adapter.texts
-    node_operator_id = query.data.removeprefix(UNFOLLOW_OPERATOR_PREFIX)
+    node_operator_id = normalise_node_operator_id(query.data.removeprefix(UNFOLLOW_OPERATOR_PREFIX))
     chat_storage = context.chat_storage()
     if chat_storage.node_operators.unfollow(node_operator_id):
         context.bot_storage.node_operator_chats.unsubscribe(node_operator_id, effective_chat.id)

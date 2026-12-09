@@ -121,6 +121,16 @@ def ensure_int_set(values: Any) -> Set[int]:
     return result
 
 
+def normalise_node_operator_id(value: object) -> str:
+    """Use one key for decimal aliases and retain other legacy keys verbatim."""
+    key = str(value)
+    if not key.isdecimal():
+        return key
+    if not key.isascii():
+        key = "".join(str(int(digit)) for digit in key)
+    return key.lstrip("0") or "0"
+
+
 def normalise_node_operator_map(mapping: Any) -> Dict[str, Set[int]]:
     if mapping is None:
         return {}
@@ -133,13 +143,8 @@ def normalise_node_operator_map(mapping: Any) -> Dict[str, Set[int]]:
 
     normalised: Dict[str, Set[int]] = {}
     for key, value in items:
-        str_key = str(key)
-        chats = ensure_int_set(value)
-        if chats:
-            normalised[str_key] = chats
-        else:
-            # retain empty sets to preserve explicit registrations
-            normalised[str_key] = set()
+        operator_id = normalise_node_operator_id(key)
+        normalised.setdefault(operator_id, set()).update(ensure_int_set(value))
     return normalised
 
 
@@ -147,7 +152,7 @@ def normalise_node_operator_ids(values: Any) -> Set[str]:
     if not values:
         return set()
     try:
-        return {str(value) for value in values if value is not None}
+        return {normalise_node_operator_id(value) for value in values if value is not None}
     except TypeError:  # pragma: no cover - defensive
         logger.warning("Ignoring malformed node operator list: %r", values)
         return set()
@@ -221,12 +226,12 @@ class NodeOperatorChats:
         self._bot_data[self._key] = normalise_node_operator_map(self._bot_data.get(self._key))
 
     def subscribe(self, node_operator_id: str, chat_id: int) -> None:
-        key = self._normalise_node_operator_id(node_operator_id)
+        key = normalise_node_operator_id(node_operator_id)
         chats = self._mapping.setdefault(key, set())
         chats.add(int(chat_id))
 
     def unsubscribe(self, node_operator_id: str, chat_id: int) -> None:
-        key = self._normalise_node_operator_id(node_operator_id)
+        key = normalise_node_operator_id(node_operator_id)
         chats = self._mapping.get(key)
         if chats is None:
             return
@@ -236,7 +241,7 @@ class NodeOperatorChats:
             self._mapping[key] = set()
 
     def chats_for(self, node_operator_id: str) -> Set[int]:
-        key = self._normalise_node_operator_id(node_operator_id)
+        key = normalise_node_operator_id(node_operator_id)
         return set(self._mapping.get(key, set()))
 
     def ids(self) -> Set[str]:
@@ -247,7 +252,7 @@ class NodeOperatorChats:
         node_operator_ids: Iterable[str],
         actual_chat_ids: Iterable[int],
     ) -> Set[int]:
-        desired = {self._normalise_node_operator_id(no_id) for no_id in node_operator_ids}
+        desired = {normalise_node_operator_id(no_id) for no_id in node_operator_ids}
         actual = set(actual_chat_ids)
         targets: Set[int] = set()
         for no_id in desired:
@@ -301,10 +306,6 @@ class NodeOperatorChats:
     @property
     def _mapping(self) -> Dict[str, Set[int]]:
         return self._bot_data[self._key]
-
-    @staticmethod
-    def _normalise_node_operator_id(node_operator_id: str) -> str:
-        return str(node_operator_id)
 
 
 class AggregationWindowStore:
@@ -649,10 +650,10 @@ class NodeOperatorSubscriptions:
         return set(self._values)
 
     def follow(self, node_operator_id: str) -> None:
-        self._values.add(str(node_operator_id))
+        self._values.add(normalise_node_operator_id(node_operator_id))
 
     def unfollow(self, node_operator_id: str) -> bool:
-        key = str(node_operator_id)
+        key = normalise_node_operator_id(node_operator_id)
         if key in self._values:
             self._values.remove(key)
             return True

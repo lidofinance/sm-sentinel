@@ -19,6 +19,7 @@ from sentinel.app.alertmanager_storage import (
     AlertmanagerPreferences,
     PendingAlertDelivery,
 )
+from sentinel.config import ExplorerLinks
 from sentinel.metrics.alertmanager import AlertmanagerMetrics
 from sentinel.modules.base import BaseModuleAdapter
 
@@ -60,9 +61,11 @@ class AlertmanagerDeliveryService:
         source_ids: frozenset[str],
         resolve_chats: Callable[[str], set[int]],
         send_message: Callable[[int, str], Awaitable[None]],
+        explorers: ExplorerLinks = ExplorerLinks(None, None),
         clock: Callable[[], float] = time.time,
     ) -> None:
         self._database = database
+        self._default_enabled = database.identity.module_type.alertmanager_enabled_by_default
         self._chat_migrations = chat_migrations
         self._chain_id = chain_id
         self._module_adapter = module_adapter
@@ -71,6 +74,7 @@ class AlertmanagerDeliveryService:
         self._source_ids = source_ids
         self._resolve_chats = resolve_chats
         self._send_message = send_message
+        self._explorers = explorers
         self._clock = clock
         self._wake = asyncio.Event()
         self._metrics_lock = asyncio.Lock()
@@ -127,21 +131,28 @@ class AlertmanagerDeliveryService:
             # A retry acknowledges the original recipients, even if subscriptions have since changed.
             if await outbox.has_receipt(source_id, digest, now=now):
                 return AlertmanagerSubmission(accepted=False)
-            disabled_recipients = await AlertmanagerPreferences(session).disabled_recipients(
-                source_id
-            )
+            preferences = await AlertmanagerPreferences(session).for_source(source_id)
             deliveries: list[tuple[str, int, str]] = []
-            opted_out: set[tuple[str, int]] = set()
+            disabled: set[tuple[str, int]] = set()
             for alert in alerts:
                 subscribers = self._resolve_chats(alert.node_operator_id)
-                opted_out.update(
-                    (alert.node_operator_id, chat_id)
-                    for chat_id in subscribers & disabled_recipients
+                recipients = {
+                    chat_id
+                    for chat_id in subscribers
+                    if preferences.get(chat_id, self._default_enabled)
+                }
+                disabled.update(
+                    (alert.node_operator_id, chat_id) for chat_id in subscribers - recipients
                 )
-                recipients = subscribers - disabled_recipients
                 if not recipients:
                     continue
-                messages = alert.messages(source_id=source_id)
+                messages = alert.messages(
+                    source_id=source_id,
+                    explorers=self._explorers,
+                    node_operator_name=self._module_adapter.cached_node_operator_name(
+                        int(alert.node_operator_id)
+                    ),
+                )
                 for chat_id in sorted(recipients):
                     deliveries.extend(
                         (alert.node_operator_id, chat_id, message) for message in messages
@@ -155,7 +166,7 @@ class AlertmanagerDeliveryService:
                             "splitting; reduce the alert group size or annotation length"
                         )
             await outbox.enqueue_new(source_id, digest, deliveries, now=now)
-        for operator_id, chat_id in sorted(opted_out):
+        for operator_id, chat_id in sorted(disabled):
             _log_source_disabled(source_id, operator_id, chat_id, stage="enqueue")
         self._schedule_metrics_refresh()
         self._wake.set()
@@ -203,8 +214,10 @@ class AlertmanagerDeliveryService:
                     return False
                 # Recheck Alertmanager preferences and subscriptions for queued notifications.
                 subscribed = delivery.chat_id in self._resolve_chats(delivery.node_operator_id)
-                source_disabled = subscribed and await AlertmanagerPreferences(session).is_disabled(
-                    delivery.chat_id, delivery.source_id
+                source_disabled = subscribed and not await AlertmanagerPreferences(
+                    session
+                ).is_enabled(
+                    delivery.chat_id, delivery.source_id, default_enabled=self._default_enabled
                 )
             if not subscribed or source_disabled:
                 async with self._database.transaction() as session:
@@ -279,10 +292,10 @@ def _log_source_disabled(
     source_id: str, node_operator_id: str, chat_id: int, *, stage: str
 ) -> None:
     logger.info(
-        "Alertmanager notification for node operator %s skipped because chat %s disabled source %s",
+        "Alertmanager notification for node operator %s skipped because source %s is off for chat %s",
         node_operator_id,
-        chat_id,
         source_id,
+        chat_id,
         extra={
             "source_id": source_id,
             "node_operator_id": node_operator_id,

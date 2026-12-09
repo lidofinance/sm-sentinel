@@ -56,6 +56,12 @@ def read_field(value, field: str, index: int):
     return value[index]
 
 
+def node_operator_line(operator_id: str | int, name: str | None = None) -> str:
+    if name:
+        return f"Node Operator: #{operator_id} - {name}"
+    return f"nodeOperatorId: {operator_id}"
+
+
 def transaction_footer(node_operator_line: str, tx_link: str) -> Text:
     return Text(nl(), node_operator_line, nl(1), TextLink("Transaction", url=tx_link))
 

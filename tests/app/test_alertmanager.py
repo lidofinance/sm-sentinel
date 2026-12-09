@@ -21,6 +21,7 @@ from sentinel.alertmanager_auth import AlertmanagerSource
 from sentinel.app.storage import BotStorage
 from sentinel.app.health import HealthState
 from sentinel.app.logging import JsonFormatter
+from sentinel.config import ExplorerLinks
 from sentinel.services.alertmanager import AlertmanagerDeliveryService
 
 KEY_EVM = "a" * 43
@@ -87,6 +88,7 @@ async def receiver(
         database=database,
         resolve_chats=lambda operator_id: storage.resolve_target_chats({operator_id}),
         send_message=sender,
+        explorers=ExplorerLinks(None, "https://beacon.example"),
     )
     server = AlertmanagerWebhookServer(
         metrics=metrics,
@@ -199,6 +201,42 @@ async def test_http_batch_delivers_only_each_operators_text_to_its_subscribers(r
     assert all("All operators secret" not in text for _, text in deliveries)
     assert all("Second operator" not in text for chat_id, text in deliveries if chat_id == 100)
     assert all("First operator" not in text for chat_id, text in deliveries if chat_id == 200)
+
+
+async def test_http_batch_renders_cached_operator_name_and_falls_back_to_id(
+    receiver, payload, monkeypatch
+):
+    operator_names = {42: "Operator_[A]"}
+    monkeypatch.setattr(receiver.module_adapter, "cached_node_operator_name", operator_names.get)
+    second = copy.deepcopy(payload["alerts"][0])
+    second["labels"]["node_operator_id"] = "7"
+    payload["alerts"].append(second)
+
+    response = await receiver.client.post("/webhooks/alertmanager", json=payload)
+
+    assert response.status == HTTPStatus.ACCEPTED
+    await receiver.wait_for_messages(4)
+    assert [
+        (call.args[0], call.args[1].splitlines()[-2]) for call in receiver.sender.await_args_list
+    ] == [
+        (100, r"Node Operator: \#42 \- Operator\_\[A\]"),
+        (300, r"Node Operator: \#42 \- Operator\_\[A\]"),
+        (200, "nodeOperatorId: 7"),
+        (300, "nodeOperatorId: 7"),
+    ]
+
+
+async def test_http_delivery_includes_link_from_epoch_annotation(receiver, payload):
+    payload["alerts"][0]["annotations"]["epoch"] = "240"
+
+    response = await receiver.client.post("/webhooks/alertmanager", json=payload)
+
+    assert response.status == HTTPStatus.ACCEPTED
+    await receiver.wait_for_messages(2)
+    assert all(
+        "[Epoch 240](https://beacon.example/epoch/240)" in call.args[1]
+        for call in receiver.sender.await_args_list
+    )
 
 
 async def test_receiver_shutdown_does_not_close_shared_database(receiver):
