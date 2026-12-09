@@ -7,6 +7,10 @@ class ModuleType(StrEnum):
     COMMUNITY = "community-onchain-v1"
     CURATED = "curated-onchain-v2"
 
+    @property
+    def alertmanager_enabled_by_default(self) -> bool:
+        return self is ModuleType.COMMUNITY
+
 
 def decode_module_type(raw: bytes | HexBytes) -> ModuleType:
     raw_bytes = bytes(raw)

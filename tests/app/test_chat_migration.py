@@ -113,18 +113,25 @@ async def test_group_opt_outs_survive_chat_migration_and_block_queued_delivery(m
     state = migrated_chat
     async with state.database.transaction() as session:
         preferences = AlertmanagerPreferences(session)
-        await preferences.set_enabled(-100, "evm", enabled=False)
-        await preferences.set_enabled(-100, "shared", enabled=False)
-        await preferences.set_enabled(-200, "shared", enabled=False)
-        await preferences.set_enabled(-200, "other", enabled=False)
+        await preferences.set_enabled(-100, "evm", enabled=False, default_enabled=True)
+        await preferences.set_enabled(-100, "shared", enabled=False, default_enabled=True)
+        await preferences.set_enabled(-100, "on", enabled=True, default_enabled=True)
+        await preferences.set_enabled(-100, "other", enabled=True, default_enabled=True)
+        await preferences.set_enabled(-200, "shared", enabled=False, default_enabled=True)
+        await preferences.set_enabled(-200, "other", enabled=False, default_enabled=True)
 
     await state.migrations.migrate(-100, -200)
     await state.migrations.migrate(-100, -200)
 
     async with state.database.session() as session:
         preferences = AlertmanagerPreferences(session)
-        assert await preferences.disabled_sources(-100) == set()
-        assert await preferences.disabled_sources(-200) == {"evm", "shared", "other"}
+        assert await preferences.for_chat(-100) == {}
+        assert await preferences.for_chat(-200) == {
+            "evm": False,
+            "shared": False,
+            "other": False,
+            "on": True,
+        }
     while await state.service.deliver_one():
         pass
     assert await pending(state.database) == []
