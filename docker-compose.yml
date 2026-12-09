@@ -1,6 +1,10 @@
 services:
   csm-sentinel:
-    build: .
+    build:
+      context: .
+      args:
+        PYTHON_BUILDER_IMAGE: dhi.io/python:3.12.16-debian13-dev@sha256:696f343916948987f54df49ca17540090e455018d0f66a7d7f0d3fbcfeccf6c7
+        PYTHON_RUNTIME_IMAGE: dhi.io/python:3.12.16-debian13@sha256:f15f781e36b500ea418b45873c1b93327b3adbea5b3e38abbe3987c9fd75ec27
     env_file: .env
     volumes:
       - csm-sentinel-persistence:/app/.storage

@@ -6,7 +6,7 @@ on:
   workflow_dispatch:
     inputs:
       TAG:
-        description: Image tag to push
+        description: Published stable GitHub Release tag (e.g. v1.2.3)
         required: true
         type: string
 
@@ -16,12 +16,10 @@ permissions:
 jobs:
   build-and-push:
     if: github.ref_name == 'main'
-    uses: lidofinance/actions/.github/workflows/k8s-build-push-harbor.yml@c7b5b6c5d8013046347d728d748fa741eb214e28
+    uses: lidofinance/actions/.github/workflows/k8s-build-push-harbor.yml@8c56666a3e4b5639eb33c04fa34834fa30298b01
     with:
+      target: prod
       tag: ${{ inputs.TAG }}
-      registry: registry.prod.k8s-prod.org
-      registry_username: ${{ vars.REGISTRY_USERNAME }}
-      image: team-csm/sm-sentinel
-      environment: harbor_prod_release
-    secrets:
-      registry_token: ${{ secrets.HARBOR_PROD_TOKEN }}
+      harbor_project: team-csm
+      image: sm-sentinel
+    secrets: inherit
