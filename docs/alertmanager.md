@@ -175,8 +175,15 @@ even when it has no eligible recipients. Telegram delivery runs asynchronously.
 In a private chat, group, or supergroup, open `/start` → **Alertmanager alerts** and tap a source
 to turn its alerts off or on across the chat's operator subscriptions. Any group member can change
 the group's settings. The bot posts each change in the same group or forum topic with the source,
-its new state, and the member who changed it. Sources are enabled by default. While a source is
-off, the bot skips its alerts, including messages already queued for the chat.
+its new state, and the member who changed it. On CSM and CSM 0x02, sources start on. On CM
+(Curated Module), sources start off. The default comes from the on-chain module type and
+applies to each source until the chat chooses a setting. While a source is off, the bot skips
+its alerts, including messages already queued for the chat.
+
+When upgrading an existing instance, including Hoodi, Sentinel preserves every saved opt-out.
+The old schema stored only opt-outs, so a source previously switched back on has no saved
+row. Such sources inherit the module default on upgrade. On CM, tap the source in
+**Alertmanager alerts** to resume delivery. Subsequent choices of either state survive restarts.
 
 Pending messages survive restarts and cancellation;
 subscriptions are rechecked before sending. Sending relies on PTB and the shared
@@ -242,7 +249,7 @@ and chain/module runtime identity. Startup checks existing database ownership be
 Alembic. Schema upgrades and initial identity binding share one transaction, including when
 the webhook receiver is disabled. Repositories receive a session and use namespaced tables.
 Alertmanager uses `alertmanager_requests` and `alertmanager_deliveries` for its outbox, and
-`alertmanager_disabled_sources` for opt-outs keyed by Telegram chat ID and source ID.
+`alertmanager_preferences` for explicit on/off settings keyed by Telegram chat ID and source ID.
 A repository that stores Telegram chat IDs
 subclasses `ChatScopedRepository` and is registered with `ChatMigrationService` in bootstrap,
 so chat migrations move its rows in the same transaction as the journal entry.

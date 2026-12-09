@@ -323,11 +323,14 @@ def _alertmanager_source_token(source_id: str) -> str:
 async def _render_alertmanager_settings(
     query: CallbackQuery, context: "BotContext", chat_id: int, source_ids: list[str], page: int
 ) -> None:
-    async with context.runtime.database.session() as session:
-        disabled_sources = await AlertmanagerPreferences(session).disabled_sources(chat_id)
+    database = context.runtime.database
+    async with database.session() as session:
+        preferences = await AlertmanagerPreferences(session).for_chat(chat_id)
     buttons = []
     for source_id in source_ids:
-        enabled = source_id not in disabled_sources
+        enabled = preferences.get(
+            source_id, database.identity.module_type.alertmanager_enabled_by_default
+        )
         buttons.append(
             InlineKeyboardButton(
                 f"{'On' if enabled else 'Off'} · {source_id}",
@@ -393,9 +396,13 @@ async def set_alertmanager_alerts(update: Update, context: "BotContext") -> None
         if _alertmanager_source_token(source_id) != token:
             continue
         async with context.runtime.chat_migrations.state_lock:
-            async with context.runtime.database.transaction() as session:
+            database = context.runtime.database
+            async with database.transaction() as session:
                 changed = await AlertmanagerPreferences(session).set_enabled(
-                    chat.id, source_id, enabled=enabled
+                    chat.id,
+                    source_id,
+                    enabled=enabled,
+                    default_enabled=database.identity.module_type.alertmanager_enabled_by_default,
                 )
         if changed and chat.type != Chat.PRIVATE:
             state = "on" if enabled else "off"

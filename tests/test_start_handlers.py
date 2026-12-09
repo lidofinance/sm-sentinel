@@ -19,6 +19,8 @@ from sentinel.handlers.start import (
     _followed_operator_options,
     _parse_node_operator_ids,
 )
+from sentinel.app.storage import RuntimeIdentity
+from sentinel.module_types import ModuleType
 from sentinel.modules.base import NodeOperatorOption
 from sentinel.modules.curated.texts import CuratedTexts
 
@@ -102,10 +104,14 @@ def test_operator_keyboard_uses_paginated_curated_options():
     "chat_type, chat_id, thread_id",
     [("private", 100, None), ("group", -100, None), ("supergroup", -100200, 42)],
 )
-async def test_chat_members_can_disable_and_reenable_an_alertmanager_source(
-    database_factory, monkeypatch, chat_type, chat_id, thread_id
+@pytest.mark.parametrize(
+    "module_type, initial, toggled",
+    [(ModuleType.COMMUNITY, "On", "Off"), (ModuleType.CURATED, "Off", "On")],
+)
+async def test_chat_members_can_toggle_an_alertmanager_source(
+    database_factory, monkeypatch, chat_type, chat_id, thread_id, module_type, initial, toggled
 ):
-    database = await database_factory()
+    database = await database_factory(identity=RuntimeIdentity(560048, "0x1234", module_type))
     send = AsyncMock()
     edit = AsyncMock()
     monkeypatch.setattr(ExtBot, "initialize", AsyncMock())
@@ -176,27 +182,30 @@ async def test_chat_members_can_disable_and_reenable_an_alertmanager_source(
     assert settings_button.text == "Alertmanager alerts"
     await process_update(settings_button.callback_data, member_id=another_member)
     keyboard = edit.await_args.kwargs["reply_markup"].inline_keyboard
-    assert keyboard[0][0].text == "On · monitor-0"
+    assert keyboard[0][0].text == f"{initial} · monitor-0"
     await process_update(keyboard[-2][-1].callback_data, member_id=third_member)
     source_button = edit.await_args.kwargs["reply_markup"].inline_keyboard[0][0]
-    assert source_button.text == f"On · {long_id}"
+    assert source_button.text == f"{initial} · {long_id}"
     assert len(source_button.callback_data.encode()) <= 64
     send.assert_not_awaited()
 
     await process_update(source_button.callback_data, member_id=third_member)
     await process_update(source_button.callback_data, member_id=another_member)
-    enable_button = edit.await_args.kwargs["reply_markup"].inline_keyboard[0][0]
-    assert enable_button.text == f"Off · {long_id}"
+    restore_button = edit.await_args.kwargs["reply_markup"].inline_keyboard[0][0]
+    assert restore_button.text == f"{toggled} · {long_id}"
     await database.close()
     await database.open()
     async with database.session() as session:
-        assert await AlertmanagerPreferences(session).disabled_sources(chat_id) == {long_id}
-        assert await AlertmanagerPreferences(session).disabled_recipients(long_id) == {chat_id}
+        assert await AlertmanagerPreferences(session).for_chat(chat_id) == {
+            long_id: toggled == "On"
+        }
 
-    await process_update(enable_button.callback_data, member_id=another_member)
-    await process_update(enable_button.callback_data, member_id=third_member)
+    await process_update(restore_button.callback_data, member_id=another_member)
+    await process_update(restore_button.callback_data, member_id=third_member)
     async with database.session() as session:
-        assert await AlertmanagerPreferences(session).disabled_sources(chat_id) == set()
+        assert await AlertmanagerPreferences(session).for_chat(chat_id) == {
+            long_id: initial == "On"
+        }
 
     if chat_type == "private":
         send.assert_not_awaited()
@@ -206,13 +215,13 @@ async def test_chat_members_can_disable_and_reenable_an_alertmanager_source(
                 "chat_id": chat_id,
                 "message_thread_id": thread_id,
                 "parse_mode": "MarkdownV2",
-                "text": rf"Alertmanager · `{long_id}` alerts turned off for this chat by Reader\_300\.",
+                "text": rf"Alertmanager · `{long_id}` alerts turned {toggled.lower()} for this chat by Reader\_300\.",
             },
             {
                 "chat_id": chat_id,
                 "message_thread_id": thread_id,
                 "parse_mode": "MarkdownV2",
-                "text": rf"Alertmanager · `{long_id}` alerts turned on for this chat by Reader\_200\.",
+                "text": rf"Alertmanager · `{long_id}` alerts turned {initial.lower()} for this chat by Reader\_200\.",
             },
         ]
 

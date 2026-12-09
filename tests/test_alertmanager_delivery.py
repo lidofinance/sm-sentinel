@@ -15,7 +15,8 @@ from sentinel.app.alertmanager_storage import (
     AlertmanagerOutboxFull,
     AlertmanagerPreferences,
 )
-from sentinel.app.storage import BotStorage
+from sentinel.app.storage import BotStorage, RuntimeIdentity
+from sentinel.module_types import ModuleType
 from sentinel.services.alertmanager import (
     AlertmanagerDeliveryService,
     AlertmanagerBatchTooLarge,
@@ -99,7 +100,9 @@ async def test_source_opt_out_applies_at_enqueue_and_delivery_for_one_chat(
     assert (await service.submit("evm", "before-opt-out", alerts)).queued_messages == 3
 
     async with database.transaction() as session:
-        await AlertmanagerPreferences(session).set_enabled(100, "evm", enabled=False)
+        await AlertmanagerPreferences(session).set_enabled(
+            100, "evm", enabled=False, default_enabled=True
+        )
     assert (await service.submit("evm", "after-opt-out", (*alerts, alerts[1]))).queued_messages == 1
     assert (await service.submit("other", "other-source", alerts)).queued_messages == 3
     while await service.deliver_one():
@@ -126,8 +129,41 @@ async def test_source_opt_out_applies_at_enqueue_and_delivery_for_one_chat(
     ]
 
     async with database.transaction() as session:
-        await AlertmanagerPreferences(session).set_enabled(100, "evm", enabled=True)
+        await AlertmanagerPreferences(session).set_enabled(
+            100, "evm", enabled=True, default_enabled=True
+        )
     assert (await service.submit("evm", "after-opt-in", alerts)).queued_messages == 3
+
+
+async def test_curated_source_requires_opt_in_at_enqueue_and_delivery(
+    database_factory, module_adapter_factory, chat_migrations_factory
+):
+    database = await database_factory(identity=RuntimeIdentity(1, "0x1234", ModuleType.CURATED))
+    sender = AsyncMock()
+    service = AlertmanagerDeliveryService(
+        database=database,
+        chat_migrations=chat_migrations_factory(database),
+        chain_id=1,
+        module_adapter=module_adapter_factory(),
+        metrics=AlertmanagerMetrics(CollectorRegistry()),
+        source_ids=frozenset({"evm", "other"}),
+        resolve_chats=lambda _: {100, 200},
+        send_message=sender,
+    )
+    alerts = (make_alert(),)
+    assert (await service.submit("evm", "before", alerts)).queued_messages == 0
+    async with database.transaction() as session:
+        # Simulate an existing queued message from before the default changed.
+        await AlertmanagerOutbox(session).enqueue_new("evm", "legacy", [("42", 200, "old")], now=0)
+        await AlertmanagerPreferences(session).set_enabled(
+            100, "evm", enabled=True, default_enabled=False
+        )
+    assert (await service.submit("evm", "after", alerts)).queued_messages == 1
+    assert (await service.submit("other", "other", alerts)).queued_messages == 0
+    while await service.deliver_one():
+        pass
+    sender.assert_awaited_once()
+    assert sender.await_args.args[0] == 100
 
 
 async def test_completed_chats_are_not_repeated_after_restart(
