@@ -7,6 +7,7 @@ from telegram.constants import ParseMode
 from telegram.error import BadRequest, TelegramError
 
 from sentinel.app.alertmanager_storage import AlertmanagerPreferences
+from sentinel.app.storage import normalise_node_operator_id
 from sentinel.handlers.state import Callback, States
 from sentinel.handlers.tracking import add_user_if_required
 from sentinel.handlers.utils import is_admin, reply_with_markup
@@ -65,7 +66,7 @@ def _parse_node_operator_ids(raw_text: str) -> list[str]:
             node_operator_id = node_operator_id[1:].strip()
         if not node_operator_id:
             return []
-        ids.append(node_operator_id)
+        ids.append(normalise_node_operator_id(node_operator_id))
     return list(dict.fromkeys(ids))
 
 
@@ -81,7 +82,7 @@ def _sort_node_operator_ids(node_operator_ids: set[str]) -> list[str]:
                 0,
                 int(node_operator_id),
             )
-            if node_operator_id.isdigit()
+            if node_operator_id.isdecimal()
             else (1, node_operator_id)
         ),
     )
@@ -142,7 +143,7 @@ def _build_operator_keyboard(
 async def _format_following(context: "BotContext", node_operator_ids: set[str]) -> str:
     labels = []
     for node_operator_id in _sort_node_operator_ids(node_operator_ids):
-        if node_operator_id.isdigit():
+        if node_operator_id.isdecimal():
             labels.append(
                 await context.runtime.module_adapter.node_operator_label(int(node_operator_id))
             )
@@ -158,7 +159,7 @@ async def _followed_operator_options(
 ) -> tuple[NodeOperatorOption, ...]:
     options = []
     for node_operator_id in _sort_node_operator_ids(node_operator_ids):
-        if not node_operator_id.isdigit():
+        if not node_operator_id.isdecimal():
             continue
         numeric_id = int(node_operator_id)
         options.append(
@@ -226,8 +227,9 @@ async def _valid_node_operator_ids(
     valid_ids: list[str] = []
     invalid_ids: list[str] = []
     for node_operator_id in ids:
-        if node_operator_id.isdigit() and await context.runtime.module_adapter.is_valid_operator_id(
-            int(node_operator_id)
+        if (
+            node_operator_id.isdecimal()
+            and await context.runtime.module_adapter.is_valid_operator_id(int(node_operator_id))
         ):
             valid_ids.append(str(int(node_operator_id)))
         else:
@@ -508,6 +510,7 @@ async def follow_node_operator_button(update: Update, context: "BotContext") -> 
     node_operator_id = query.data.removeprefix(FOLLOW_OPERATOR_PREFIX)
     valid_ids, invalid_ids = await _valid_node_operator_ids(context, [node_operator_id])
     if valid_ids and not invalid_ids:
+        node_operator_id = valid_ids[0]
         chat_storage = context.chat_storage()
         context.bot_storage.node_operator_chats.subscribe(node_operator_id, effective_chat.id)
         chat_storage.node_operators.follow(node_operator_id)
@@ -560,7 +563,7 @@ async def unfollow_node_operator_message(update: Update, context: "BotContext") 
     missing_ids = [
         node_operator_id
         for node_operator_id in node_operator_ids
-        if not node_operator_id.isdigit() or node_operator_id not in followed_ids
+        if not node_operator_id.isdecimal() or node_operator_id not in followed_ids
     ]
 
     if node_operator_ids and not missing_ids:
@@ -610,7 +613,7 @@ async def unfollow_node_operator_button(update: Update, context: "BotContext") -
     await query.answer()
 
     texts = context.runtime.module_adapter.texts
-    node_operator_id = query.data.removeprefix(UNFOLLOW_OPERATOR_PREFIX)
+    node_operator_id = normalise_node_operator_id(query.data.removeprefix(UNFOLLOW_OPERATOR_PREFIX))
     chat_storage = context.chat_storage()
     if chat_storage.node_operators.unfollow(node_operator_id):
         context.bot_storage.node_operator_chats.unsubscribe(node_operator_id, effective_chat.id)

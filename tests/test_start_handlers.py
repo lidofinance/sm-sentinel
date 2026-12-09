@@ -59,6 +59,10 @@ def test_parse_node_operator_ids_accepts_hashes_and_commas():
     assert _parse_node_operator_ids("#1, 2, #3, 2") == ["1", "2", "3"]
 
 
+def test_parse_node_operator_ids_merges_decimal_aliases():
+    assert _parse_node_operator_ids("#00042, ٤٢, 42, ٠٠") == ["42", "0"]
+
+
 def test_parse_node_operator_ids_rejects_empty_comma_items():
     assert _parse_node_operator_ids("1, , 2") == []
 

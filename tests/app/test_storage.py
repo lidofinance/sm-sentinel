@@ -235,6 +235,28 @@ def test_node_operator_chats_initial_normalisation():
     assert chats.chats_for("empty") == set()
 
 
+def test_restored_operator_aliases_merge_subscriptions_and_survive_reopening():
+    bot_data = {
+        "user_ids": {100, 200, 300},
+        "no_ids_to_chats": {"00042": {100}, "٤٢": {200}, 42: {300}, "42": set()},
+    }
+    chat_data = {"node_operators": {"00042", "٤٢", 42}}
+    for _ in range(2):
+        storage = BotStorage(bot_data)
+        subscriptions = ChatStorage(chat_data).node_operators
+        assert storage.resolve_target_chats({"42"}) == {100, 200, 300}
+        assert subscriptions.ids() == {"42"}
+        assert storage.node_operator_chats.ids() == {"42"}
+
+    assert subscriptions.unfollow("٠٤٢")
+    storage.node_operator_chats.unsubscribe("042", 100)
+    assert storage.resolve_target_chats({"42"}) == {200, 300}
+    subscriptions.follow("٠٤٢")
+    storage.node_operator_chats.subscribe("042", 100)
+    assert subscriptions.ids() == {"42"}
+    assert storage.resolve_target_chats({"42"}) == {100, 200, 300}
+
+
 def test_node_operator_chats_subscribe_unsubscribe_preserve_keys():
     bot_data: dict[str, object] = {}
     chats = NodeOperatorChats(bot_data)
