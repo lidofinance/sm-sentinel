@@ -198,7 +198,7 @@ async def test_http_batch_renders_cached_operator_name_and_falls_back_to_id(
     receiver, payload, monkeypatch
 ):
     operator_names = {42: "Operator_[A]"}
-    monkeypatch.setattr(receiver.module_adapter, "cached_node_operator_name", operator_names.get)
+    monkeypatch.setattr(receiver.module_adapter, "node_operator_name", operator_names.get)
     second = copy.deepcopy(payload["alerts"][0])
     second["labels"]["node_operator_id"] = "7"
     payload["alerts"].append(second)

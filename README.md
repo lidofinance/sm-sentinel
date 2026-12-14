@@ -18,6 +18,16 @@ The bot discovers the module type from `MODULE_ADDRESS` on startup and wires the
 
 For CSM, subscriptions are managed by Node Operator ID. For Curated, the bot also shows Node Operator labels from the MetaRegistry when they are available.
 
+Before Telegram polling starts, Sentinel reads the operator count and Curated names at a
+single block. Startup requires the count. If a name is unavailable, the menu shows the
+operator ID. Menu navigation and subscription validation use this in-memory directory
+without RPC calls. `NodeOperatorAdded` and `OperatorMetadataSet` keep it current.
+
+At startup Sentinel reads any intervening blocks that fall outside the configured
+notification replay range solely to update the directory and module registration.
+Historical alerts still use metadata at the event block. Replaying older events
+cannot replace newer names in the menu.
+
 ## Public Instances
 These bots are owned by [@skhomuti](https://t.me/skhomuti):
 

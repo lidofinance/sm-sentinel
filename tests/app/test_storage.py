@@ -1,5 +1,6 @@
 import asyncio
 from dataclasses import replace
+from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
 import pytest
@@ -8,7 +9,7 @@ from sentinel.app.chain_state import BufferedEvent, ChainState
 from sentinel.app.chats import Subscriptions
 from sentinel.app.database_models import ChatRow
 from sentinel.app.telegram_adapters import send_to_chats
-from sentinel.models import Block, Event
+from sentinel.models import Block, Event, EventHandler
 from sentinel.modules.aggregation import AggregationGroups, NodeOperatorEventAggregator
 from sentinel.services.aggregation import EventProcessor
 from sentinel.services.digest import DigestGroups
@@ -165,12 +166,18 @@ async def test_failed_window_handoff_survives_restart_and_keeps_checkpoint(
         AggregationGroups.VALIDATOR_WITHDRAWALS, frozenset({"Deposit"})
     )
     sink = AsyncMock(side_effect=RuntimeError("handoff"))
+    adapter = SimpleNamespace(
+        event_handlers={
+            "Deposit": EventHandler(
+                "Deposit", notification=AsyncMock(), aggregation_group=aggregator.group
+            )
+        },
+        event_aggregators=lambda: (aggregator,),
+    )
     service = EventProcessor(
         state=chain_state,
         emit_notification=sink,
-        aggregators=(aggregator,),
-        digests={},
-        process_event=AsyncMock(),
+        module_adapter=adapter,
     )
     events = [
         replace(chain_event, args={"nodeOperatorId": 1}, block=n, log_index=n) for n in [1, 4, 5, 6]
@@ -189,9 +196,7 @@ async def test_failed_window_handoff_survives_restart_and_keeps_checkpoint(
     await EventProcessor(
         state=state,
         emit_notification=sink,
-        aggregators=(aggregator,),
-        digests={},
-        process_event=AsyncMock(),
+        module_adapter=adapter,
     ).handle_block(Block(5))
     assert sink.await_args.args[0].source_events == tuple(events[:3])
     assert (state.processed_block, state.pending_windows) == (5, 1)
@@ -206,9 +211,12 @@ async def test_digest_deletion_and_job_marker_rollback_together(chain_state, dat
     processor = EventProcessor(
         state=chain_state,
         emit_notification=AsyncMock(),
-        process_event=AsyncMock(),
-        digests={"Deposit": name},
-        aggregators=(),
+        module_adapter=SimpleNamespace(
+            event_handlers={
+                "Deposit": EventHandler("Deposit", notification=AsyncMock(), digest_name=name)
+            },
+            event_aggregators=tuple,
+        ),
     )
     await processor.handle_events([chain_event])
     async with database.transaction() as session:

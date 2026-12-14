@@ -34,6 +34,8 @@ from .helpers import start_anvil, start_anvil_node, stop_anvil
 
 
 class _BlockOnlyAdapter:
+    operator_snapshot_block = None
+
     def __init__(self, addresses):
         self.addresses = addresses
 
@@ -46,11 +48,7 @@ class _BlockOnlyAdapter:
             ),
         )
 
-    def notifiable_events(self):
-        return {"Ping"}
-
-    def side_effect_events(self):
-        return set()
+    event_handlers = {}
 
     def topic_abis(self):
         return (

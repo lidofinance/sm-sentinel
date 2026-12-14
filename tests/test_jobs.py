@@ -11,7 +11,7 @@ from sentinel.app.database_models import ChainStateRow
 from sentinel.app.secrets import SecretBundle
 from sentinel.config import Config
 from sentinel.jobs import JobContext, latest_scheduled_for
-from sentinel.models import Event
+from sentinel.models import Event, EventHandler
 from sentinel.services.aggregation import EventProcessor
 from sentinel.services.digest import DigestGroups
 
@@ -166,9 +166,12 @@ async def test_deposit_digest_job_flushes_through_processed_block(chain_state):
     processor = EventProcessor(
         state=chain_state,
         emit_notification=AsyncMock(),
-        process_event=AsyncMock(),
-        digests={"Deposit": name},
-        aggregators=(),
+        module_adapter=SimpleNamespace(
+            event_handlers={
+                "Deposit": EventHandler("Deposit", notification=AsyncMock(), digest_name=name)
+            },
+            event_aggregators=tuple,
+        ),
     )
     supervisor = SimpleNamespace(
         wait_until_subscribed=AsyncMock(),

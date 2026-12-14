@@ -13,11 +13,9 @@ from sentinel.app.health import HealthState
 from sentinel.config import Config
 from sentinel.metrics.registry import DEFAULT_METRICS
 from sentinel.models import EventNotification
-from sentinel.modules.side_effects import ModuleEventSideEffects
 from sentinel.rpc import Subscription
 from sentinel.rpc_provider import RpcAvailabilityError
 from sentinel.services.aggregation import EventProcessor
-from sentinel.services.digest import digest_by_event
 
 logger = logging.getLogger(__name__)
 logging.getLogger("web3.providers.WebSocketProvider").setLevel(logging.WARNING)
@@ -67,10 +65,8 @@ def build_module_runtime(
     event_messages = module_adapter.build_event_messages()
     processor = EventProcessor(
         state=state,
-        process_event=ModuleEventSideEffects(module_adapter).process_event,
+        module_adapter=module_adapter,
         emit_notification=emit_notification,
-        aggregators=module_adapter.event_aggregators(),
-        digests=digest_by_event(event_messages.event_handlers),
     )
     raw_subscription.add_event_consumer(processor)
     raw_subscription.add_block_consumer(processor)
@@ -99,6 +95,7 @@ class ModuleRuntimeSupervisor:
         self._emit_notification = emit_notification
         self._shutdown = asyncio.Event()
         self._ready = asyncio.Event()
+        self._initial_sync = True
         self.module_runtime = self._new_module_runtime(module_adapter)
 
     def _new_module_runtime(self, module_adapter: "BaseModuleAdapter") -> ModuleRuntime:
@@ -124,7 +121,7 @@ class ModuleRuntimeSupervisor:
 
     @property
     def digest_names(self) -> frozenset[str]:
-        return frozenset(self.module_runtime.processor.digests.values())
+        return self.module_runtime.processor.digest_names
 
     def setup_signal_handlers(self, loop: "AbstractEventLoop") -> None:
         loop.add_signal_handler(signal.SIGINT, self._signal_handler, loop)
@@ -196,6 +193,14 @@ class ModuleRuntimeSupervisor:
             # Long backfills should not trip the startup probe. Readiness still waits.
             self._health.mark_startup_complete()
         head = await raw.get_block_number()
+        if self._initial_sync:
+            # Normal replay already updates the adapter from start through head.
+            through = min(start - 1, head) if start else head
+            snapshot = self.module_runtime.module_adapter.operator_snapshot_block
+            if snapshot is not None and snapshot < through:
+                events = await raw.fetch_events(snapshot + 1, through)
+                if events:
+                    await self.module_runtime.processor.handle_events(events, state_only=True)
         if start == 0:
             checkpoint = max(head - 1, 0)
             await self._state.checkpoint(checkpoint, initial=True)
@@ -203,6 +208,7 @@ class ModuleRuntimeSupervisor:
             await raw.resume_live()
         else:
             await raw.replay_blocks(start, end_block=head, suppress_live_events_until=head)
+        self._initial_sync = False
 
     async def wait_until_subscribed(self, *, timeout: float | None = None) -> None:
         """Wait through connection replacements until the replay has finished."""

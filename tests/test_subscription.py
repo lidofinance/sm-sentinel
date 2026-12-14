@@ -34,7 +34,8 @@ from sentinel.rpc_provider import (
     RpcSubscriptionReconnectRequired,
 )
 from sentinel.services.aggregation import EventProcessor
-from sentinel.services.digest import DigestGroups, digest_by_event
+from sentinel.services.digest import DigestGroups
+from sentinel.modules.registry import RegisterEventHandler
 from sentinel.services.subscription import (
     ModuleRuntimeSupervisor,
 )
@@ -66,11 +67,7 @@ class _FakeModuleAdapter:
     def event_sources(self):
         return ()
 
-    def notifiable_events(self):
-        return set()
-
-    def side_effect_events(self):
-        return set()
+    event_handlers = {}
 
     def topic_abis(self):
         return ()
@@ -217,15 +214,21 @@ def _make_processing_harness(
                 event_names=event_names,
             ),
         )
-    side_effects = SimpleNamespace(process_event=AsyncMock())
+    handlers = {
+        "TestEvent": EventHandler("TestEvent", notification=AsyncMock(), update_state=AsyncMock()),
+        DEPOSIT_EVENT: EventHandler(
+            DEPOSIT_EVENT, notification=AsyncMock(), digest_name=DigestGroups.DEPOSITED_SIGNING_KEYS
+        ),
+        **{
+            name: EventHandler(name, notification=AsyncMock(), aggregation_group=aggregation_group)
+            for name in event_names
+        },
+    }
+    adapter = SimpleNamespace(event_handlers=handlers, event_aggregators=lambda: aggregators)
     processor = EventProcessor(
-        state=chain_state,
-        process_event=side_effects.process_event,
-        emit_notification=sink.emit,
-        aggregators=aggregators,
-        digests={DEPOSIT_EVENT: DigestGroups.DEPOSITED_SIGNING_KEYS},
+        state=chain_state, module_adapter=adapter, emit_notification=sink.emit
     )
-    return SimpleNamespace(sink=sink, side_effects=side_effects, processor=processor)
+    return SimpleNamespace(sink=sink, adapter=adapter, processor=processor)
 
 
 @pytest.fixture
@@ -400,6 +403,67 @@ async def test_daily_digest_waits_for_backfill_or_shutdown(supervisor, chain_sta
         await task
 
 
+@pytest.mark.parametrize(
+    "checkpoint, block_from, expected_ranges, replayed",
+    [
+        (None, None, [(124, 130)], False),
+        (120, 0, [(124, 130)], False),
+        (120, None, [(121, 130)], True),
+        (126, None, [(124, 126), (127, 130)], False),
+    ],
+)
+async def test_operator_snapshot_gap_does_not_change_notification_replay(
+    supervisor, chain_state, checkpoint, block_from, expected_ranges, replayed
+):
+    if checkpoint is not None:
+        await chain_state.checkpoint(checkpoint)
+    supervisor.cfg = supervisor.cfg.model_copy(update={"block_from": block_from})
+    adapter = supervisor.module_runtime.module_adapter
+    adapter.chain.w3 = SimpleNamespace(
+        provider=SimpleNamespace(is_connected=AsyncMock(return_value=True)),
+        eth=SimpleNamespace(get_block_number=AsyncMock(return_value=123)),
+    )
+    adapter.contracts.module.functions = Mock()
+    count = AsyncMock(return_value=1)
+    adapter.contracts.module.functions.getNodeOperatorsCount.return_value.call = count
+    await adapter.warm_up()
+    assert not adapter.is_valid_operator_id(1)
+    raw = supervisor.raw_subscription
+    added = replace(_make_event(125), event="NodeOperatorAdded", address=adapter.addresses.module)
+    live = _make_event(131)
+    consumer = SimpleNamespace(handle_events=AsyncMock())
+    raw.add_event_consumer(consumer)
+    ranges = []
+
+    async def fetch(*, start_block, end_block):
+        ranges.append((start_block, end_block))
+        return [added] if start_block <= added.block <= end_block else []
+
+    async def head():
+        await raw._emit_subscription_event(live)
+        return 130
+
+    raw.get_block_number = head
+    raw._event_log_reader = SimpleNamespace(
+        connected_w3=AsyncMock(return_value=object()), fetch_events=fetch
+    )
+    task = asyncio.create_task(supervisor.subscribe())
+    try:
+        await supervisor.wait_until_subscribed(timeout=2)
+        assert adapter.is_valid_operator_id(1)
+        count.assert_awaited_once_with(block_identifier=123)
+        assert ranges == expected_ranges
+        delivered = [call.args[0] for call in consumer.handle_events.await_args_list]
+        assert delivered == ([[added], [live]] if replayed else [[live]])
+        supervisor._emit_notification.assert_not_awaited()
+        assert chain_state.processed_block == (
+            129 if checkpoint is None or block_from == 0 else 130
+        )
+    finally:
+        supervisor.request_shutdown()
+        await task
+
+
 async def test_live_logs_during_head_read_are_reconciled_with_replay(supervisor, chain_state):
     await chain_state.checkpoint(123)
     raw = supervisor.raw_subscription
@@ -433,15 +497,17 @@ async def test_live_logs_during_head_read_are_reconciled_with_replay(supervisor,
 
 
 @pytest.mark.asyncio
-async def test_module_runtime_dispatches_side_effects_before_notification_sink(chain_state):
+async def test_module_runtime_updates_state_before_notification_sink(chain_state):
     harness = _make_processing_harness(chain_state, aggregation_group=None, event_names=frozenset())
     calls = []
-    harness.side_effects.process_event.side_effect = lambda event: calls.append("side_effects")
+    harness.adapter.event_handlers["TestEvent"].update_state.side_effect = lambda adapter, event: (
+        calls.append("state")
+    )
     harness.sink.emit.side_effect = lambda event: calls.append("notification")
 
     await harness.processor.handle_events([_make_event(block=1)])
 
-    assert calls == ["side_effects", "notification"]
+    assert calls == ["state", "notification"]
 
 
 @pytest.mark.asyncio
@@ -992,10 +1058,15 @@ async def test_distribution_report_events_are_aggregated_in_one_block_window(cha
     sink = SimpleNamespace(emit=AsyncMock())
     aggregation = EventProcessor(
         state=chain_state,
-        process_event=AsyncMock(),
-        digests={},
+        module_adapter=SimpleNamespace(
+            event_handlers={
+                "DistributionLogUpdated": EventHandler(
+                    "DistributionLogUpdated", notification=AsyncMock()
+                )
+            },
+            event_aggregators=lambda: (DistributionReportAggregator(),),
+        ),
         emit_notification=sink.emit,
-        aggregators=(DistributionReportAggregator(),),
     )
     first_report = (
         _make_distribution_event(
@@ -1177,7 +1248,9 @@ async def test_named_digests_keep_and_flush_events_independently(chain_state):
         log_index=2,
     )
     harness = _make_processing_harness(chain_state, aggregation_group=None)
-    harness.processor.digests[TOTAL_SIGNING_KEYS_COUNT_CHANGED] = other_digest_name
+    harness.adapter.event_handlers[TOTAL_SIGNING_KEYS_COUNT_CHANGED] = EventHandler(
+        TOTAL_SIGNING_KEYS_COUNT_CHANGED, notification=AsyncMock(), digest_name=other_digest_name
+    )
     await harness.processor.handle_events([deposit_event])
     await harness.processor.handle_events([other_event])
     await harness.processor.flush_digest(DigestGroups.DEPOSITED_SIGNING_KEYS, other_event.block)
@@ -1186,24 +1259,45 @@ async def test_named_digests_keep_and_flush_events_independently(chain_state):
     assert (await chain_state.digest(other_digest_name, 999))[0] == (other_event,)
 
 
-def test_build_digests_rejects_multiple_event_types_for_one_digest():
-    event_handlers = {
-        event_name: SimpleNamespace(
-            event=event_name,
-            digest_name="shared_digest",
-        )
-        for event_name in (DEPOSIT_EVENT, TOTAL_SIGNING_KEYS_COUNT_CHANGED)
-    }
+def test_registration_rejects_multiple_event_types_for_one_digest():
+    register = RegisterEventHandler({})
+    register(DEPOSIT_EVENT, digest_name="shared_digest")(AsyncMock())
+    with pytest.raises(ValueError, match="assigned to multiple events"):
+        register(TOTAL_SIGNING_KEYS_COUNT_CHANGED, digest_name="shared_digest")(AsyncMock())
 
-    with pytest.raises(RuntimeError, match="assigned to multiple events"):
-        digest_by_event(event_handlers)
+
+def test_registration_rejects_replacing_an_existing_state_update():
+    register = RegisterEventHandler({})
+    register.state_only("Added", AsyncMock())
+    with pytest.raises(ValueError, match="Duplicate event registration: Added"):
+        register("Added")(AsyncMock())
+
+
+def test_only_notifications_need_templates_even_when_disabled():
+    register = RegisterEventHandler({})
+    register.state_only("Added", AsyncMock())
+    register("Changed", notification_disabled=True)(AsyncMock())
+    register.validate({"Changed": str}, {"Changed": "Name changed"})
+    with pytest.raises(ValueError, match="messages mismatch.*Added"):
+        register.validate({"Changed": str, "Added": str}, {"Changed": "Name changed"})
+    with pytest.raises(ValueError, match="descriptions mismatch.*Changed"):
+        register.validate({"Changed": str}, {})
+
+
+def test_event_handler_rejects_empty_or_buffered_state_only_registrations():
+    with pytest.raises(ValueError, match="has no handler"):
+        EventHandler("Empty")
+    with pytest.raises(ValueError, match="cannot be buffered"):
+        EventHandler("Added", update_state=AsyncMock(), digest_name="daily")
+    with pytest.raises(ValueError, match="cannot be buffered"):
+        EventHandler("Added", update_state=AsyncMock(), aggregation_group=AggregationGroup("keys"))
 
 
 def test_event_handler_rejects_aggregation_and_digest_buffering_together():
     with pytest.raises(ValueError, match="cannot use both aggregation and digest buffering"):
         EventHandler(
             event=DEPOSIT_EVENT,
-            handler=AsyncMock(),
+            notification=AsyncMock(),
             aggregation_group=AggregationGroups.TOTAL_SIGNING_KEY_COUNTS,
             digest_name=DigestGroups.DEPOSITED_SIGNING_KEYS,
         )
@@ -1494,12 +1588,8 @@ async def test_pending_aggregation_is_emitted_once_on_restart(chain_state):
     application = SimpleNamespace(update_queue=SimpleNamespace(put=AsyncMock()))
     processor = EventProcessor(
         state=restored,
-        process_event=AsyncMock(),
+        module_adapter=harness.adapter,
         emit_notification=TelegramNotificationSink(application).emit,
-        digests={},
-        aggregators=(
-            NodeOperatorEventAggregator(group, frozenset({TOTAL_SIGNING_KEYS_COUNT_CHANGED})),
-        ),
     )
     await processor.resume_pending()
     await processor.resume_pending()
@@ -1634,8 +1724,8 @@ async def test_handle_event_log_does_not_advance_block_with_notification_plan(ch
 
 
 @pytest.mark.asyncio
-async def test_handle_curated_release_broadcast_reaches_chats_without_subscriptions(chain_state):
-    plan = NotificationPlan.broadcast("Curated Module is live!")
+async def test_broadcast_reaches_active_chats_without_subscriptions(chain_state):
+    plan = NotificationPlan.broadcast("Module update")
     sub = _make_notification_handler(event_messages_return=plan)
     context = await _make_context(chain_state, 100)
     for chat, kind in [(100, "private"), (200, "group"), (300, "channel")]:

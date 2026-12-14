@@ -97,6 +97,34 @@ async def test_runtime_identity_mismatch_stops_before_polling_and_cleans_up(data
     assert "another runtime" in (health.snapshot().fatal_error or "")
 
 
+async def test_missing_operator_snapshot_stops_before_polling(monkeypatch):
+    from sentinel.app import bootstrap
+
+    monkeypatch.setattr(bootstrap, "DEFAULT_METRICS", AppMetrics(CollectorRegistry()))
+    runtime = MagicMock()
+    runtime.application = AsyncMock()
+    runtime.application.add_error_handler = MagicMock()
+    runtime.database = AsyncMock()
+    runtime.chain_state.load = AsyncMock()
+    runtime.module_adapter.warm_up = AsyncMock(
+        side_effect=RuntimeError("operator count unavailable")
+    )
+    runtime.health = HealthState()
+    runtime.alertmanager_server.stop = AsyncMock()
+    runtime.module_supervisor.close = AsyncMock()
+    runtime.chain.close = AsyncMock()
+    runtime.heartbeat_task = asyncio.create_task(asyncio.Event().wait())
+
+    with pytest.raises(RuntimeError, match="operator count unavailable"):
+        await _run(runtime)
+
+    runtime.application.updater.start_polling.assert_not_awaited()
+    runtime.module_supervisor.subscribe.assert_not_called()
+    runtime.database.close.assert_awaited_once()
+    assert runtime.health.snapshot().warmup_error == "operator count unavailable"
+    assert runtime.heartbeat_task.cancelled()
+
+
 @pytest.mark.asyncio
 async def test_subscription_start_propagates_early_supervisor_failure():
     never_subscribed = asyncio.Event()

@@ -280,7 +280,8 @@ async def _run(runtime: BotRuntime) -> None:
             await runtime.module_adapter.warm_up()
         except Exception as exc:
             runtime.health.mark_warmup_failed(exc)
-            logger.warning("Failed to warm up module adapter cache", exc_info=True)
+            # Synchronous subscription validation requires a real operator count.
+            raise
         else:
             runtime.health.mark_warmup_complete()
 

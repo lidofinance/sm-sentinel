@@ -1,7 +1,6 @@
 import datetime
 import logging
 from dataclasses import dataclass
-from typing import TYPE_CHECKING
 
 from async_lru import alru_cache
 from eth_utils import humanize_wei
@@ -9,7 +8,7 @@ from eth_utils import humanize_wei
 from sentinel.models import Event, EventHandler, EventNotification
 from sentinel.modules.aggregation import AggregationGroups
 from sentinel.modules.base_events import BaseModule, _format_date
-from sentinel.modules.curated.adapter import CURATED_EVENTS
+from sentinel.modules.curated.adapter import CuratedModuleAdapter
 from sentinel.modules.curated.operator_groups import (
     OperatorAllocation,
     OperatorGroupChange,
@@ -24,43 +23,22 @@ from sentinel.modules.curated.texts import (
     event_transaction_footer_tx_only,
     event_transaction_footer_with_operator_name,
 )
-from sentinel.modules.distribution import (
-    DistributionLogFetcher,
-    default_distribution_log_fetcher,
-)
+from sentinel.modules.distribution import DistributionLogFetcher
 from sentinel.services.digest import DigestGroups
 from sentinel.modules.formatting import read_field
 from sentinel.modules.registry import RegisterEventHandler
 from sentinel.notifications import NotificationPlan
 
-if TYPE_CHECKING:
-    from sentinel.modules.curated.adapter import CuratedModuleAdapter
-
-CURATED_EVENTS_TO_FOLLOW: dict[str, EventHandler] = {}
 logger = logging.getLogger(__name__)
 
-
-def register_event(event_name: str, aggregation_group=None, digest_name: str | None = None):
-    return RegisterEventHandler(
-        CURATED_EVENTS_TO_FOLLOW,
-        event_name,
-        aggregation_group=aggregation_group,
-        digest_name=digest_name,
-    )
+CURATED_EVENTS_TO_FOLLOW: dict[str, EventHandler] = {}
+register_event = RegisterEventHandler(CURATED_EVENTS_TO_FOLLOW)
+register_event.state_only("NodeOperatorAdded", CuratedModuleAdapter.update_operator_count)
+register_event.state_only("Resumed", CuratedModuleAdapter.discover_module_id)
 
 
 def assert_event_mappings() -> None:
-    catalog_events = set(CURATED_EVENTS)
-    events = set(CURATED_EVENTS_TO_FOLLOW.keys())
-    messages = set(CURATED_EVENT_MESSAGES.keys())
-    descriptions = set(CURATED_EVENT_DESCRIPTIONS.keys())
-    assert catalog_events == events, "Missed events: " + str(
-        catalog_events.symmetric_difference(events)
-    )
-    assert events == messages, "Missed events: " + str(events.symmetric_difference(messages))
-    assert events == descriptions, "Missed events: " + str(
-        events.symmetric_difference(descriptions)
-    )
+    register_event.validate(CURATED_EVENT_MESSAGES, CURATED_EVENT_DESCRIPTIONS)
 
 
 def _operator_group_name(group_info) -> str | None:
@@ -96,26 +74,21 @@ class CuratedEventMessages(BaseModule):
 
     def __init__(
         self,
-        module_adapter: "CuratedModuleAdapter",
-        distribution_log_fetcher: "DistributionLogFetcher | None" = None,
-    ):
-        self._distribution_log_fetcher = (
-            distribution_log_fetcher or default_distribution_log_fetcher
-        )
-        super().__init__(module_adapter)
+        module_adapter: CuratedModuleAdapter,
+        distribution_log_fetcher: DistributionLogFetcher | None = None,
+    ) -> None:
+        super().__init__(module_adapter, distribution_log_fetcher)
+        meta_registry = module_adapter.contracts.meta_registry
+        self.meta_registry = meta_registry
 
-    def _bind_module_adapter(self, module_adapter: "CuratedModuleAdapter") -> None:
-        super()._bind_module_adapter(module_adapter)
-        self.meta_registry = module_adapter.contracts.meta_registry
+        @alru_cache(maxsize=512)
+        async def fetch_metadata(node_operator_id: int, block: int) -> NodeOperatorMetadata:
+            metadata = await meta_registry.functions.getOperatorMetadata(node_operator_id).call(
+                block_identifier=block
+            )
+            return NodeOperatorMetadata(name=read_field(metadata, "name", 0) or None)
 
-    @alru_cache(maxsize=512)
-    async def _fetch_node_operator_metadata(
-        self, node_operator_id: int, block: int
-    ) -> NodeOperatorMetadata:
-        metadata = await self.meta_registry.functions.getOperatorMetadata(node_operator_id).call(
-            block_identifier=block
-        )
-        return NodeOperatorMetadata(name=read_field(metadata, "name", 0) or None)
+        self._fetch_node_operator_metadata = fetch_metadata
 
     async def _node_operator_metadata_or_none(
         self, node_operator_id: int, block: int
@@ -244,14 +217,6 @@ class CuratedEventMessages(BaseModule):
         return template(
             key, key_url, humanize_wei(event.args["delayFee"])
         ) + await self.notification_footer(event)
-
-    # TODO: Remove the temporary release notification after the CMv2 launch.
-    @register_event("Resumed")
-    async def resumed(self, event: EventNotification):
-        if event.address.lower() != self.module_address.lower():
-            return None
-        template = self._require_message_template(event.event)
-        return template() + await self.notification_footer(event)
 
     @register_event("BondDepositedETH")
     async def bond_deposited_eth(self, event: EventNotification):
@@ -580,7 +545,9 @@ class CuratedEventMessages(BaseModule):
 
         return NotificationPlan.per_chat(all_operator_ids, render)
 
-    @register_event("OperatorMetadataSet")
+    @register_event(
+        "OperatorMetadataSet", update_state=CuratedModuleAdapter.update_operator_metadata
+    )
     async def operator_metadata_set(self, event: EventNotification):
         template = self._require_message_template(event.event)
         return template(event.args["metadata"]) + await self.notification_footer(event)
@@ -611,7 +578,10 @@ register_event("VettedSigningKeysCountDecreased")(
     CuratedEventMessages.vetted_signing_keys_count_decreased
 )
 register_event("KeyRemovalChargeApplied")(CuratedEventMessages.key_removal_charge_applied)
-register_event("KeyAllocatedBalanceChanged")(CuratedEventMessages.key_allocated_balance_changed)
+# TODO: Re-enable after KeyAllocatedBalanceChanged notifications are batched.
+register_event("KeyAllocatedBalanceChanged", notification_disabled=True)(
+    CuratedEventMessages.key_allocated_balance_changed
+)
 register_event("BondCurveSet")(CuratedEventMessages.bond_curve_set)
 register_event("NodeOperatorManagerAddressChangeProposed")(
     CuratedEventMessages.node_operator_manager_address_change_proposed
@@ -642,6 +612,7 @@ register_event("GeneralDelayedPenaltyCompensated")(
 register_event("ValidatorSlashingReported")(CuratedEventMessages.validator_slashing_reported)
 register_event(
     "ValidatorExitRequest",
+    predicate=CuratedModuleAdapter.staking_module_id_matches,
     aggregation_group=AggregationGroups.VALIDATOR_EXIT_REQUESTS,
 )(CuratedEventMessages.validator_exit_request)
 register_event("TriggeredExitFeeRecorded")(CuratedEventMessages.triggered_exit_fee_recorded)

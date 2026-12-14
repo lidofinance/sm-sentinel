@@ -87,6 +87,7 @@ This document captures practical conventions for working with this repo using ag
 
 ## Adding Events/ABIs
 - Place new ABIs under `abi/` and import them in `models.py`.
-- Extend the module-specific event registry via decorators in `sentinel/modules/<module>/events.py` and add matching message/description entries in `sentinel/modules/<module>/texts.py`.
-- Ensure `rpc.py` subscriptions/topics include the relevant ABIs and addresses from `CFG`.
-- Maintain the invariant checked in `main.py` that events, messages, and descriptions are in sync.
+- In `sentinel/modules/<module>/events.py`, use `@register_event(...)` for notifications. Pass `update_state=Adapter.method` to also apply the raw log before buffering, or use `register_event.state_only(...)` for state updates alone.
+- Add matching messages and descriptions in `texts.py` for all notifications, including temporarily disabled ones. State-only registrations need neither.
+- Keep contract addresses, topic filters, auxiliary logs for aggregators, and ABIs in the module adapter. Subscription setup verifies that registered events have ABIs.
+- Use `predicate=Adapter.method` on a registration for state-dependent filtering. It runs in log order before aggregation, so it sees updates from earlier events in the same batch.

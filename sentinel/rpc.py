@@ -192,6 +192,11 @@ class Subscription:
         """Hold live heads and logs while the supervisor determines the replay range."""
         self._buffered_subscription_items = []
 
+    async def fetch_events(self, start_block: int, end_block: int) -> list[Event] | None:
+        return await self._event_log_reader.fetch_events(
+            start_block=start_block, end_block=end_block
+        )
+
     async def replay_blocks(
         self,
         start_block: int,
@@ -237,10 +242,7 @@ class Subscription:
                 len(self._event_sources),
             )
 
-            events = await self._event_log_reader.fetch_events(
-                start_block=batch_start,
-                end_block=batch_end,
-            )
+            events = await self.fetch_events(batch_start, batch_end)
 
             if events is None:
                 break
@@ -280,8 +282,6 @@ class Subscription:
         if not event_abi:
             return
         event = decode_event(self._w3, event_abi, result)
-        if hasattr(context, "predicate") and not context.predicate(event):
-            return
         self._health.mark_progress()
         await self._emit_subscription_event(event)
 
@@ -299,19 +299,14 @@ class Subscription:
             filter_params = log_filter_for_source(source, self._abi_by_topics)
             if filter_params is None:
                 continue
-            handler_context = {}
-            if source.predicate is not None:
-                handler_context["predicate"] = source.predicate
-
-            kwargs: dict[str, Any] = {
-                "handler": self._handle_event_log_subscription,
-                "parallelize": False,
-                **filter_params,
-            }
-            if handler_context:
-                kwargs["handler_context"] = handler_context
-
-            subscriptions.append(LogsSubscription(**kwargs))
+            subscriptions.append(
+                LogsSubscription(
+                    address=source.address,
+                    topics=filter_params.get("topics"),
+                    handler=self._handle_event_log_subscription,
+                    parallelize=False,
+                )
+            )
         subscriptions.append(
             NewHeadsSubscription(
                 handler=self._handle_new_head_subscription,

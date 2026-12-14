@@ -222,11 +222,7 @@ async def test_get_block_number_uses_persistent_provider(monkeypatch):
         def event_sources(self):
             return ()
 
-        def notifiable_events(self):
-            return set()
-
-        def side_effect_events(self):
-            return set()
+        event_handlers = {}
 
         def topic_abis(self):
             return ()
@@ -276,11 +272,7 @@ async def test_replay_blocks_uses_configured_event_log_reader():
         def event_sources(self):
             return ()
 
-        def notifiable_events(self):
-            return set()
-
-        def side_effect_events(self):
-            return set()
+        event_handlers = {}
 
         def topic_abis(self):
             return ()
@@ -308,7 +300,7 @@ async def test_replay_blocks_uses_configured_event_log_reader():
     subscription.add_block_consumer(block_consumer)
     event = Event(
         event="ScopedEvent",
-        args={"keep": True},
+        args={},
         block=1,
         tx=HexBytes("0xdeadbeef"),
         address="0x0000000000000000000000000000000000000001",
@@ -363,7 +355,6 @@ async def test_web3_event_log_reader_fetches_source_events_without_subscription(
             "scoped",
             "0x0000000000000000000000000000000000000002",
             frozenset({"ScopedEvent"}),
-            lambda event: event.args["keep"],
         ),
     )
     abi_by_topics = {topic: {"name": "ScopedEvent"}}
@@ -377,7 +368,7 @@ async def test_web3_event_log_reader_fetches_source_events_without_subscription(
     decoded_events = [
         Event(
             event="ScopedEvent",
-            args={"keep": True},
+            args={},
             block=1,
             tx=HexBytes("0xdeadbeef"),
             address="0x0000000000000000000000000000000000000002",
@@ -386,7 +377,7 @@ async def test_web3_event_log_reader_fetches_source_events_without_subscription(
         ),
         Event(
             event="ScopedEvent",
-            args={"keep": True},
+            args={},
             block=1,
             tx=HexBytes("0xfeedbeef"),
             address="0x0000000000000000000000000000000000000002",
@@ -444,69 +435,6 @@ async def test_web3_event_log_reader_splits_ranges_for_provider_limits():
 
 
 @pytest.mark.asyncio
-async def test_web3_event_log_reader_filters_validator_exit_requests_by_staking_module(
-    monkeypatch,
-):
-    from sentinel.models import Event
-    from sentinel.modules.base import EventSource
-    from sentinel.web3_event_log_reader import Web3EventLogReader
-
-    topic = HexBytes("0x" + "03" * 32)
-    w3 = SimpleNamespace(
-        provider=SimpleNamespace(
-            is_connected=AsyncMock(return_value=True),
-            connect=AsyncMock(),
-        ),
-        eth=SimpleNamespace(
-            get_logs=AsyncMock(
-                return_value=[{"topics": [topic], "id": 1}, {"topics": [topic], "id": 2}]
-            ),
-        ),
-    )
-    reader = Web3EventLogReader(
-        w3,
-        event_sources=(
-            EventSource(
-                "vebo",
-                "0x0000000000000000000000000000000000000002",
-                frozenset({"ValidatorExitRequest"}),
-                lambda event: event.args["stakingModuleId"] == 5,
-            ),
-        ),
-        abi_by_topics={topic: {"name": "ValidatorExitRequest"}},
-        request_interval_seconds=None,
-    )
-    decoded_events = [
-        Event(
-            event="ValidatorExitRequest",
-            args={"stakingModuleId": 1, "nodeOperatorId": 42},
-            block=1,
-            tx=HexBytes("0xdeadbeef"),
-            address="0x0000000000000000000000000000000000000002",
-            log_index=1,
-            transaction_index=0,
-        ),
-        Event(
-            event="ValidatorExitRequest",
-            args={"stakingModuleId": 5, "nodeOperatorId": 42},
-            block=1,
-            tx=HexBytes("0xfeedbeef"),
-            address="0x0000000000000000000000000000000000000002",
-            log_index=2,
-            transaction_index=0,
-        ),
-    ]
-    monkeypatch.setattr(
-        "sentinel.web3_event_log_reader.decode_event",
-        lambda w3, event_abi, log: decoded_events.pop(0),
-    )
-
-    events = await reader.fetch_events(start_block=1, end_block=2)
-
-    assert [event.args["stakingModuleId"] for event in events] == [5]
-
-
-@pytest.mark.asyncio
 async def test_web3_event_log_reader_skips_empty_source_event_filters():
     from sentinel.modules.base import EventSource
     from sentinel.web3_event_log_reader import Web3EventLogReader
@@ -525,7 +453,6 @@ async def test_web3_event_log_reader_skips_empty_source_event_filters():
                 "empty",
                 "0x0000000000000000000000000000000000000002",
                 frozenset(),
-                None,
             ),
         ),
         abi_by_topics={},
@@ -541,6 +468,19 @@ async def test_web3_event_log_reader_skips_empty_source_event_filters():
     w3.eth.get_logs.assert_not_awaited()
 
 
+def test_build_event_bindings_requires_abi_for_state_updates():
+    from sentinel.models import EventHandler
+    from sentinel.web3_events import build_event_bindings
+
+    adapter = SimpleNamespace(
+        event_handlers={"Missing": EventHandler("Missing", update_state=AsyncMock())},
+        event_sources=tuple,
+        topic_abis=tuple,
+    )
+    with pytest.raises(RuntimeError, match="Missing event ABI.*Missing"):
+        build_event_bindings(adapter)
+
+
 def test_build_event_bindings_preserves_source_event_filter_intent():
     from sentinel.modules.base import EventSource
     from sentinel.web3_events import build_event_bindings
@@ -552,21 +492,15 @@ def test_build_event_bindings_preserves_source_event_filter_intent():
                     "all",
                     "0x0000000000000000000000000000000000000001",
                     None,
-                    None,
                 ),
                 EventSource(
                     "empty",
                     "0x0000000000000000000000000000000000000002",
                     frozenset(),
-                    None,
                 ),
             )
 
-        def notifiable_events(self):
-            return {"Notifiable"}
-
-        def side_effect_events(self):
-            return set()
+        event_handlers = {}
 
         def topic_abis(self):
             return ()

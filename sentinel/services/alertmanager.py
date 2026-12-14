@@ -166,7 +166,7 @@ class AlertmanagerDeliveryService:
                     messages = alert.messages(
                         source_id=source_id,
                         explorers=self._explorers,
-                        node_operator_name=self._module_adapter.cached_node_operator_name(
+                        node_operator_name=self._module_adapter.node_operator_name(
                             int(alert.node_operator_id)
                         ),
                     )

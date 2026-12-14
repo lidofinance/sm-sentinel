@@ -123,10 +123,7 @@ class Web3EventLogReader:
                         and event_abi["name"] not in source.event_names
                     ):
                         continue
-                    event = decode_event(w3, event_abi, log)
-                    if source.predicate is not None and not source.predicate(event):
-                        continue
-                    events.append(event)
+                    events.append(decode_event(w3, event_abi, log))
 
         return sorted(
             events,

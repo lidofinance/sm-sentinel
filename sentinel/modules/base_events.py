@@ -1,12 +1,15 @@
 import datetime
 import logging
-from typing import Any
 
+from async_lru import alru_cache
 from eth_utils import humanize_wei
 
 from sentinel.models import Event, EventNotification
+from sentinel.modules.base import BaseModuleAdapter
 from sentinel.modules.distribution import (
     DistributionLogFetcher,
+    DistributionLogPayload,
+    default_distribution_log_fetcher,
     distribution_report_rewards,
     parse_distribution_log,
     validator_sort_key,
@@ -23,20 +26,25 @@ def _format_date(date: datetime.datetime):
 
 
 class BaseModule(EventMessageEngineBase):
-    module: Any
-    accounting: Any
-    parametersRegistry: Any
-    _distribution_log_fetcher: DistributionLogFetcher
-
-    def _bind_module_adapter(self, module_adapter: Any) -> None:
-        self.module_adapter = module_adapter
-        self.chain = module_adapter.chain
-        self.module_address = module_adapter.addresses.module
-        self.accounting_address = module_adapter.addresses.accounting
-        self.parameters_registry_address = module_adapter.addresses.parameters_registry
+    def __init__(
+        self,
+        module_adapter: BaseModuleAdapter,
+        distribution_log_fetcher: DistributionLogFetcher | None = None,
+    ) -> None:
+        super().__init__(module_adapter)
         self.module = module_adapter.contracts.module
         self.accounting = module_adapter.contracts.accounting
         self.parametersRegistry = module_adapter.contracts.parameters_registry
+
+        fetcher = distribution_log_fetcher or default_distribution_log_fetcher
+
+        @alru_cache(maxsize=3)
+        async def fetch_distribution_log(log_cid: str) -> DistributionLogPayload:
+            if not log_cid:
+                raise ValueError("log_cid must be provided")
+            return await fetcher(log_cid)
+
+        self._fetch_distribution_log = fetch_distribution_log
 
     async def deposited_signing_keys_count_changed(self, event: EventNotification):
         template = self._require_message_template(event.event)

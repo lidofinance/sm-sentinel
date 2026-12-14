@@ -138,13 +138,11 @@ def _build_operator_keyboard(
     )
 
 
-async def _format_following(context: "BotContext", node_operator_ids: set[str]) -> str:
+def _format_following(context: "BotContext", node_operator_ids: set[str]) -> str:
     labels = []
     for node_operator_id in _sort_node_operator_ids(node_operator_ids):
         if node_operator_id.isdecimal():
-            labels.append(
-                await context.runtime.module_adapter.node_operator_label(int(node_operator_id))
-            )
+            labels.append(context.runtime.module_adapter.node_operator_label(int(node_operator_id)))
         else:
             labels.append(f"#{node_operator_id}")
     if all(label.startswith("#") and label[1:].isdigit() for label in labels):
@@ -152,7 +150,7 @@ async def _format_following(context: "BotContext", node_operator_ids: set[str]) 
     return "\n".join(f"- {label}" for label in labels)
 
 
-async def _followed_operator_options(
+def _followed_operator_options(
     context: "BotContext", node_operator_ids: set[str]
 ) -> tuple[NodeOperatorOption, ...]:
     options = []
@@ -163,7 +161,7 @@ async def _followed_operator_options(
         options.append(
             NodeOperatorOption(
                 id=numeric_id,
-                label=await context.runtime.module_adapter.node_operator_label(numeric_id),
+                label=context.runtime.module_adapter.node_operator_label(numeric_id),
             )
         )
     return tuple(options)
@@ -178,12 +176,12 @@ async def _build_follow_prompt(
     if node_operator_ids:
         text = (
             texts.FOLLOW_NODE_OPERATOR_FOLLOWING.format(
-                await _format_following(context, node_operator_ids)
+                _format_following(context, node_operator_ids)
             )
             + text
         )
 
-    options = await context.runtime.module_adapter.node_operator_options()
+    options = context.runtime.module_adapter.node_operator_options()
     options = tuple(option for option in options if str(option.id) not in node_operator_ids)
     return text, _build_operator_keyboard(
         texts=texts,
@@ -201,13 +199,13 @@ async def _build_unfollow_prompt(
     node_operator_ids = await context.runtime.subscriptions.following(chat_id)
     if node_operator_ids:
         text = texts.UNFOLLOW_NODE_OPERATOR_FOLLOWING.format(
-            await _format_following(context, node_operator_ids)
+            _format_following(context, node_operator_ids)
         )
         text += texts.UNFOLLOW_NODE_OPERATOR_TEXT
     else:
         text = texts.UNFOLLOW_NODE_OPERATOR_NOT_FOLLOWING
 
-    options = await _followed_operator_options(context, node_operator_ids)
+    options = _followed_operator_options(context, node_operator_ids)
     return text, _build_operator_keyboard(
         texts=texts,
         options=options,
@@ -217,15 +215,12 @@ async def _build_unfollow_prompt(
     )
 
 
-async def _valid_node_operator_ids(
-    context: "BotContext", ids: list[str]
-) -> tuple[list[str], list[str]]:
+def _valid_node_operator_ids(context: "BotContext", ids: list[str]) -> tuple[list[str], list[str]]:
     valid_ids: list[str] = []
     invalid_ids: list[str] = []
     for node_operator_id in ids:
-        if (
-            node_operator_id.isdecimal()
-            and await context.runtime.module_adapter.is_valid_operator_id(int(node_operator_id))
+        if node_operator_id.isdecimal() and context.runtime.module_adapter.is_valid_operator_id(
+            int(node_operator_id)
         ):
             valid_ids.append(str(int(node_operator_id)))
         else:
@@ -268,7 +263,7 @@ async def _build_welcome(
     node_operator_ids = await context.runtime.subscriptions.following(chat_id)
     if node_operator_ids:
         text += texts.FOLLOW_NODE_OPERATOR_FOLLOWING.format(
-            await _format_following(context, node_operator_ids)
+            _format_following(context, node_operator_ids)
         )
     return text, InlineKeyboardMarkup(keyboard)
 
@@ -448,7 +443,7 @@ async def follow_node_operator_message(update: Update, context: "BotContext") ->
         return States.FOLLOW_NODE_OPERATOR
 
     node_operator_ids = _parse_node_operator_ids(message.text)
-    valid_ids, invalid_ids = await _valid_node_operator_ids(context, node_operator_ids)
+    valid_ids, invalid_ids = _valid_node_operator_ids(context, node_operator_ids)
     if valid_ids and not invalid_ids:
         await context.runtime.subscriptions.follow(message.chat_id, message.chat.type, valid_ids)
         followed_text = (
@@ -496,7 +491,7 @@ async def follow_node_operator_button(update: Update, context: "BotContext") -> 
 
     texts = context.runtime.module_adapter.texts
     node_operator_id = query.data.removeprefix(FOLLOW_OPERATOR_PREFIX)
-    valid_ids, invalid_ids = await _valid_node_operator_ids(context, [node_operator_id])
+    valid_ids, invalid_ids = _valid_node_operator_ids(context, [node_operator_id])
     if valid_ids and not invalid_ids:
         node_operator_id = valid_ids[0]
         await context.runtime.subscriptions.follow(

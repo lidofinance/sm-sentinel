@@ -29,7 +29,7 @@ from telegram.ext import ApplicationBuilder, ContextTypes, ExtBot
 
 
 class _FakeModuleAdapter:
-    async def node_operator_label(self, operator_id: int) -> str:
+    def node_operator_label(self, operator_id: int) -> str:
         return {
             0: "#0 - Attestant (BVI) Limited",
             1: "#1 - Attestant (BVI) Limited - IODC",
@@ -46,7 +46,7 @@ class _FakeContext:
 
 
 class _FakeGenericModuleAdapter:
-    async def node_operator_label(self, operator_id: int) -> str:
+    def node_operator_label(self, operator_id: int) -> str:
         return f"#{operator_id}"
 
 
@@ -80,9 +80,7 @@ def operator_menu(subscriptions):
             answer=AsyncMock(), edit_message_text=AsyncMock(), data=None
         ),
     )
-    adapter = SimpleNamespace(
-        texts=CuratedTexts, is_valid_operator_id=AsyncMock(side_effect=lambda n: n < 10)
-    )
+    adapter = SimpleNamespace(texts=CuratedTexts, is_valid_operator_id=lambda n: n < 10)
     runtime = SimpleNamespace(subscriptions=subscriptions, module_adapter=adapter)
     return update, SimpleNamespace(runtime=runtime)
 
@@ -118,18 +116,17 @@ async def test_messages_and_buttons_share_durable_subscriptions(
     assert await subscriptions.following(-100) == set()
 
 
-async def test_follow_validation_finishes_after_group_upgrade_and_departure(
+async def test_follow_callback_finishes_after_group_upgrade_and_departure(
     operator_menu, subscriptions
 ):
     update, context = operator_menu
     await subscriptions.membership(-100, "group", True)
 
-    async def validate(operator_id):
+    async def answer():
         await subscriptions.migrate_chat(-100, -200)
         await subscriptions.membership(-200, "supergroup", False)
-        return operator_id == 7
 
-    context.runtime.module_adapter.is_valid_operator_id = validate
+    update.callback_query.answer = answer
     update.callback_query.data = FOLLOW_OPERATOR_PREFIX + "7"
     await follow_node_operator_button(update, context)
     assert await subscriptions.following(-200) == {"7"}
@@ -138,18 +135,18 @@ async def test_follow_validation_finishes_after_group_upgrade_and_departure(
     assert await subscriptions.targets(["07"]) == {-200}
 
 
-async def test_format_following_renders_labeled_operators_as_list():
-    assert await _format_following(_FakeContext(), {"2", "0", "1"}) == (
+def test_format_following_renders_labeled_operators_as_list():
+    assert _format_following(_FakeContext(), {"2", "0", "1"}) == (
         "- #0 - Attestant (BVI) Limited\n- #1 - Attestant (BVI) Limited - IODC\n- #2 - Develp PTO"
     )
 
 
-async def test_format_following_renders_plain_operator_ids_compactly():
-    assert await _format_following(_FakeGenericContext(), {"2", "0", "1"}) == "#0, #1, #2"
+def test_format_following_renders_plain_operator_ids_compactly():
+    assert _format_following(_FakeGenericContext(), {"2", "0", "1"}) == "#0, #1, #2"
 
 
-async def test_followed_operator_options_builds_button_options_from_followed_ids():
-    assert await _followed_operator_options(_FakeContext(), {"2", "0", "1"}) == (
+def test_followed_operator_options_builds_button_options_from_followed_ids():
+    assert _followed_operator_options(_FakeContext(), {"2", "0", "1"}) == (
         NodeOperatorOption(id=0, label="#0 - Attestant (BVI) Limited"),
         NodeOperatorOption(id=1, label="#1 - Attestant (BVI) Limited - IODC"),
         NodeOperatorOption(id=2, label="#2 - Develp PTO"),
