@@ -18,6 +18,16 @@ The bot discovers the module type from `MODULE_ADDRESS` on startup and wires the
 
 For CSM, subscriptions are managed by Node Operator ID. For Curated, the bot also shows Node Operator labels from the MetaRegistry when they are available.
 
+Before Telegram polling starts, Sentinel reads the operator count and Curated names at a
+single block. Startup requires the count. If a name is unavailable, the menu shows the
+operator ID. Menu navigation and subscription validation use this in-memory directory
+without RPC calls. `NodeOperatorAdded` and `OperatorMetadataSet` keep it current.
+
+At startup Sentinel reads any intervening blocks that fall outside the configured
+notification replay range solely to update the directory and module registration.
+Historical alerts still use metadata at the event block. Replaying older events
+cannot replace newer names in the menu.
+
 ## Public Instances
 These bots are owned by [@skhomuti](https://t.me/skhomuti):
 
@@ -30,6 +40,11 @@ Please note that no guarantee is given for the availability of the bot.
 Also consider privacy concerns when using a public instance.
 
 ## Running your own instance 
+
+**Upgrading an existing instance?** Stop the previous process and back up the entire
+storage directory. Start the new image with the same bot and volume. [Revision 0004](docs/storage-plan.md)
+automatically imports the old Telegram state into `FILESTORAGE_PATH/sentinel.sqlite3`.
+Keep one trusted directory per bot.
 
 First, you need to create a bot on Telegram. You can do this by talking to the [BotFather](https://t.me/botfather).
 
@@ -121,7 +136,8 @@ the setting uses its default.
 Pass the `BLOCK_FROM` environment variable to specify the block the bot should start monitoring events from.
 Note that this may result in duplicate events if you set it to a block that the bot has already processed before.
 `BLOCK_FROM=0` allows you to skip processing past blocks and always start from the head.
-In general, you don't need to set this variable.
+By default Sentinel resumes at the block after the last committed checkpoint. A fresh
+instance starts at the head and commits the preceding block before marking startup complete.
 
 `BLOCK_BATCH_SIZE` controls how many blocks are fetched per RPC request when processing historical events.
 The default value is `10000`.
@@ -163,6 +179,34 @@ Admins can broadcast messages via the in-bot Admin panel:
 - Open `Admin` → `Broadcast`.
 - Choose `All subscribers` to send a message to every chat subscribed to any node operator, then enter your message.
 - Or choose `By node operator` and enter comma-separated node operator IDs (e.g., `1,2,3`), then enter your message.
+
+Unconfirmed broadcasts expire when the process restarts. Membership, follows and
+notification settings survive restarts.
+
+### Dry run with Telegram previews
+
+Set `DRY_RUN=true` at deployment and configure `ADMIN_IDS` to enable an additional admin
+feed. The default is `false`. **Subscribers still receive notifications and confirmed
+manual broadcasts are sent normally.** Both modes use the instance's configured
+`FILESTORAGE_PATH`, including existing subscriptions, preferences, checkpoints and queue.
+
+In a **private** chat, open `/start` → **Admin** → **Receive all alerts**. Use **Stop receiving
+all alerts** to opt out. The button and its callback are only available in dry run. The choice
+persists across restarts and is independent of operator subscriptions. An admin following an
+operator can receive both the usual notification and a preview with a routing report.
+
+Previews use the normal Telegram formatting and splitting rules. Each preview gets a separate
+routing report as a reply. On-chain broadcasts appear once in the feed, operator-specific
+messages once per operator, and personalized notifications (including digests) use all
+affected operators together. Reports count ordinary recipients, messages and distinct texts
+before Telegram splitting. They also show the number of Telegram parts for the preview.
+Rendering and send failures are reported by error type when Telegram is reachable.
+
+Alertmanager previews include alerts with zero eligible recipients and show how many chats
+disabled the source. Counts reflect submission time. Subscriber deliveries retain their normal
+durable queue and deduplication rules. Admin previews are best-effort, processed after subscriber
+messages and discarded on restart or when the preview buffer is full. Webhook responses contain
+no routing details.
 
 ## Integration test suite
 

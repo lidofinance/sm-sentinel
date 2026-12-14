@@ -1,11 +1,9 @@
-from typing import TYPE_CHECKING
-
 from eth_utils import humanize_wei
 
 from sentinel.models import Event, EventHandler, EventNotification
 from sentinel.modules.base_events import BaseModule
 from sentinel.modules.aggregation import AggregationGroups
-from sentinel.modules.community.adapter import COMMUNITY_EVENTS
+from sentinel.modules.base import BaseModuleAdapter
 from sentinel.modules.community.texts import (
     COMMUNITY_EVENT_DESCRIPTIONS,
     COMMUNITY_EVENT_MESSAGES,
@@ -14,52 +12,22 @@ from sentinel.modules.community.texts import (
     event_transaction_footer,
     event_transaction_footer_tx_only,
 )
-from sentinel.modules.distribution import DistributionLogFetcher, default_distribution_log_fetcher
 from sentinel.services.digest import DigestGroups
 from sentinel.modules.registry import RegisterEventHandler
 
-if TYPE_CHECKING:
-    from sentinel.modules.base import BaseModuleAdapter
-
 COMMUNITY_EVENTS_TO_FOLLOW: dict[str, EventHandler] = {}
-
-
-def register_event(event_name: str, aggregation_group=None, digest_name: str | None = None):
-    return RegisterEventHandler(
-        COMMUNITY_EVENTS_TO_FOLLOW,
-        event_name,
-        aggregation_group=aggregation_group,
-        digest_name=digest_name,
-    )
+register_event = RegisterEventHandler(COMMUNITY_EVENTS_TO_FOLLOW)
+register_event.state_only("NodeOperatorAdded", BaseModuleAdapter.update_operator_count)
+register_event.state_only("Resumed", BaseModuleAdapter.discover_module_id)
 
 
 def assert_event_mappings() -> None:
-    catalog_events = set(COMMUNITY_EVENTS)
-    events = set(COMMUNITY_EVENTS_TO_FOLLOW.keys())
-    messages = set(COMMUNITY_EVENT_MESSAGES.keys())
-    descriptions = set(COMMUNITY_EVENT_DESCRIPTIONS.keys())
-    assert catalog_events == events, "Missed events: " + str(
-        catalog_events.symmetric_difference(events)
-    )
-    assert events == messages, "Missed events: " + str(events.symmetric_difference(messages))
-    assert events == descriptions, "Missed events: " + str(
-        events.symmetric_difference(descriptions)
-    )
+    register_event.validate(COMMUNITY_EVENT_MESSAGES, COMMUNITY_EVENT_DESCRIPTIONS)
 
 
 class CommunityEventMessages(BaseModule):
     event_handlers = COMMUNITY_EVENTS_TO_FOLLOW
     event_messages = COMMUNITY_EVENT_MESSAGES
-
-    def __init__(
-        self,
-        module_adapter: "BaseModuleAdapter",
-        distribution_log_fetcher: "DistributionLogFetcher | None" = None,
-    ):
-        self._distribution_log_fetcher = (
-            distribution_log_fetcher or default_distribution_log_fetcher
-        )
-        super().__init__(module_adapter)
 
     async def event_footer(self, event: Event) -> str:
         tx_link = self.transaction_link(event)
@@ -117,7 +85,10 @@ register_event("VettedSigningKeysCountDecreased")(
     CommunityEventMessages.vetted_signing_keys_count_decreased
 )
 register_event("KeyRemovalChargeApplied")(CommunityEventMessages.key_removal_charge_applied)
-register_event("KeyAllocatedBalanceChanged")(CommunityEventMessages.key_allocated_balance_changed)
+# TODO: Re-enable after KeyAllocatedBalanceChanged notifications are batched.
+register_event("KeyAllocatedBalanceChanged", notification_disabled=True)(
+    CommunityEventMessages.key_allocated_balance_changed
+)
 register_event("BondCurveSet")(CommunityEventMessages.bond_curve_set)
 register_event("NodeOperatorManagerAddressChangeProposed")(
     CommunityEventMessages.node_operator_manager_address_change_proposed
@@ -151,6 +122,7 @@ register_event("GeneralDelayedPenaltyCompensated")(
 register_event("ValidatorSlashingReported")(CommunityEventMessages.validator_slashing_reported)
 register_event(
     "ValidatorExitRequest",
+    predicate=BaseModuleAdapter.staking_module_id_matches,
     aggregation_group=AggregationGroups.VALIDATOR_EXIT_REQUESTS,
 )(CommunityEventMessages.validator_exit_request)
 register_event("TriggeredExitFeeRecorded")(CommunityEventMessages.triggered_exit_fee_recorded)

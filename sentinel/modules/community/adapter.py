@@ -1,3 +1,4 @@
+from collections.abc import Mapping
 from dataclasses import dataclass
 from typing import ClassVar
 
@@ -9,6 +10,7 @@ from sentinel.app.contracts import (
     CommunityContractABIs,
 )
 from sentinel.chain import SharedChainConnection
+from sentinel.models import EventHandler
 from sentinel.module_types import ModuleType
 from sentinel.modules.base import BaseModuleAdapter, EventSource
 from sentinel.modules.community.texts import CommunityTexts
@@ -25,54 +27,6 @@ class CommunityModuleContracts:
     lido_locator: object
     staking_router: object
     vebo: object
-
-
-COMMUNITY_COMMON_EVENTS = frozenset(
-    {
-        "VettedSigningKeysCountDecreased",
-        "DepositedSigningKeysCountChanged",
-        "TotalSigningKeysCountChanged",
-        "KeyRemovalChargeApplied",
-        "BondCurveSet",
-        "TargetValidatorsCountChanged",
-        "NodeOperatorManagerAddressChangeProposed",
-        "NodeOperatorManagerAddressChanged",
-        "NodeOperatorRewardAddressChangeProposed",
-        "NodeOperatorRewardAddressChanged",
-        "ValidatorExitRequest",
-        "ValidatorExitDelayProcessed",
-        "TriggeredExitFeeRecorded",
-        "StrikesPenaltyProcessed",
-        "DistributionLogUpdated",
-    }
-)
-
-COMMUNITY_V3_ONLY_EVENTS = frozenset(
-    {
-        "GeneralDelayedPenaltyReported",
-        "GeneralDelayedPenaltySettled",
-        "GeneralDelayedPenaltyCancelled",
-        "GeneralDelayedPenaltyCompensated",
-        "ValidatorSlashingReported",
-        "BondDebtIncreased",
-        "BondDebtCovered",
-        "CustomRewardsClaimerSet",
-        "FeeSplitsSet",
-        "BondLockRemoved",
-        "KeyAllocatedBalanceChanged",
-        "ValidatorWithdrawn",
-    }
-)
-
-COMMUNITY_EVENTS = COMMUNITY_COMMON_EVENTS | COMMUNITY_V3_ONLY_EVENTS
-COMMUNITY_TEMPORARILY_DISABLED_NOTIFIABLE_EVENTS = frozenset(
-    {
-        # TODO: re-enable after KeyAllocatedBalanceChanged notifications are batched.
-        "KeyAllocatedBalanceChanged",
-    }
-)
-COMMUNITY_NOTIFIABLE_EVENTS = COMMUNITY_EVENTS - COMMUNITY_TEMPORARILY_DISABLED_NOTIFIABLE_EVENTS
-COMMUNITY_SIDE_EFFECT_EVENTS = frozenset({"NodeOperatorAdded", "Resumed"})
 
 
 class CommunityModuleAdapter(BaseModuleAdapter):
@@ -148,25 +102,17 @@ class CommunityModuleAdapter(BaseModuleAdapter):
             ),
         )
 
-    def catalog_events(self) -> set[str]:
-        return set(COMMUNITY_EVENTS - COMMUNITY_TEMPORARILY_DISABLED_NOTIFIABLE_EVENTS)
+    @property
+    def event_handlers(self) -> Mapping[str, EventHandler]:
+        from sentinel.modules.community.events import COMMUNITY_EVENTS_TO_FOLLOW
 
-    def notifiable_events(self) -> set[str]:
-        return set(COMMUNITY_NOTIFIABLE_EVENTS)
-
-    def side_effect_events(self) -> set[str]:
-        return set(COMMUNITY_SIDE_EFFECT_EVENTS)
+        return COMMUNITY_EVENTS_TO_FOLLOW
 
     def event_sources(self) -> tuple[EventSource, ...]:
         return (
             EventSource("module", self.addresses.module),
             EventSource("accounting", self.addresses.accounting),
-            EventSource(
-                "vebo",
-                self.addresses.vebo,
-                frozenset({"ValidatorExitRequest"}),
-                self.staking_module_id_matches,
-            ),
+            EventSource("vebo", self.addresses.vebo, frozenset({"ValidatorExitRequest"})),
             EventSource(
                 "fee_distributor",
                 self.addresses.fee_distributor,
@@ -194,9 +140,8 @@ class CommunityModuleAdapter(BaseModuleAdapter):
             DistributionReportAggregator,
             node_operator_aggregators_from_event_handlers,
         )
-        from sentinel.modules.community.events import COMMUNITY_EVENTS_TO_FOLLOW
 
         return (
-            *node_operator_aggregators_from_event_handlers(COMMUNITY_EVENTS_TO_FOLLOW),
+            *node_operator_aggregators_from_event_handlers(self.event_handlers),
             DistributionReportAggregator(),
         )

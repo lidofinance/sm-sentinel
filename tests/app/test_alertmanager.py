@@ -1,28 +1,25 @@
-from http import HTTPStatus
-
 import asyncio
 import copy
 import json
 from contextlib import suppress
-from sqlalchemy import text
-from sqlalchemy.exc import OperationalError
+from http import HTTPStatus
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
 import aiohttp
-from aiohttp import web
 import pytest
+from aiohttp import web
 from prometheus_client import CollectorRegistry, generate_latest
-
-from sentinel.metrics.alertmanager import AlertmanagerMetrics
-
-from sentinel.app.alertmanager import MAX_WEBHOOK_BYTES, AlertmanagerWebhookServer
 from sentinel.alertmanager_auth import AlertmanagerSource
-from sentinel.app.storage import BotStorage
+from sentinel.app.alertmanager import MAX_WEBHOOK_BYTES, AlertmanagerWebhookServer
+from sentinel.app.chats import Subscriptions
 from sentinel.app.health import HealthState
 from sentinel.app.logging import JsonFormatter
 from sentinel.config import ExplorerLinks
+from sentinel.metrics.alertmanager import AlertmanagerMetrics
 from sentinel.services.alertmanager import AlertmanagerDeliveryService
+from sqlalchemy import text
+from sqlalchemy.exc import OperationalError
 
 KEY_EVM = "a" * 43
 KEY_EVM_NEXT = "c" * 43
@@ -59,15 +56,7 @@ def webhook_module_id():
 
 
 @pytest.fixture
-async def receiver(
-    tmp_path, webhook_module_id, database_factory, module_adapter_factory, chat_migrations_factory
-):
-    storage = BotStorage({})
-    for chat_id in (100, 200, 300):
-        storage.users.add(chat_id)
-    for operator_id, chat_ids in {"42": (100, 300, 999), "7": (200, 300)}.items():
-        for chat_id in chat_ids:
-            storage.node_operator_chats.subscribe(operator_id, chat_id)
+async def receiver(tmp_path, webhook_module_id, database_factory, module_adapter_factory):
     received = asyncio.Event()
 
     async def record_delivery(chat_id, message):
@@ -77,16 +66,18 @@ async def receiver(
     now = [0.0]
     registry = CollectorRegistry()
     database = await database_factory()
+    storage = Subscriptions(database)
+    for chat, ops in ((100, ["42"]), (200, ["7"]), (300, ["42", "7"]), (999, ["42"])):
+        await storage.follow(chat, "private", ops)
+    await storage.membership(999, "private", False)
     metrics = AlertmanagerMetrics(registry)
     module_adapter = module_adapter_factory(webhook_module_id)
     service = AlertmanagerDeliveryService(
-        chat_migrations=chat_migrations_factory(database),
         metrics=metrics,
         source_ids=frozenset({"evm", "other"}),
         chain_id=1,
         module_adapter=module_adapter,
         database=database,
-        resolve_chats=lambda operator_id: storage.resolve_target_chats({operator_id}),
         send_message=sender,
         explorers=ExplorerLinks(None, "https://beacon.example"),
     )
@@ -207,7 +198,7 @@ async def test_http_batch_renders_cached_operator_name_and_falls_back_to_id(
     receiver, payload, monkeypatch
 ):
     operator_names = {42: "Operator_[A]"}
-    monkeypatch.setattr(receiver.module_adapter, "cached_node_operator_name", operator_names.get)
+    monkeypatch.setattr(receiver.module_adapter, "node_operator_name", operator_names.get)
     second = copy.deepcopy(payload["alerts"][0])
     second["labels"]["node_operator_id"] = "7"
     payload["alerts"].append(second)
@@ -430,7 +421,7 @@ async def test_retry_after_subscription_growth_still_acknowledges_accepted_batch
     response = await receiver.client.post("/webhooks/alertmanager", json=payload)
     assert response.status == HTTPStatus.ACCEPTED
     await receiver.wait_for_messages(2)
-    receiver.storage.node_operator_chats.subscribe("42", 200)
+    await receiver.storage.follow(200, "private", ["42"])
     response = await receiver.client.post("/webhooks/alertmanager", json=payload)
     assert response.status == HTTPStatus.ACCEPTED
     assert (await response.json())["accepted"] is False

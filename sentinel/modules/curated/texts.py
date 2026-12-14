@@ -214,7 +214,6 @@ CURATED_EVENT_CATALOG: list[EventDefinition] = [
     EventDefinition(
         "DistributionLogUpdated", "- 📈 New rewards distributed", EventGroup.COMMON_CURATED
     ),
-    EventDefinition("Resumed", "- 🎉 Curated Module launched", EventGroup.COMMON_CURATED),
 ]
 
 CURATED_EVENT_DESCRIPTIONS = {event.name: event.description for event in CURATED_EVENT_CATALOG}
@@ -965,20 +964,6 @@ def distribution_data_updated(
         return Text(base_message, nl(), strikes_message).as_markdown()
 
     return base_message.as_markdown()
-
-
-# TODO: Remove the temporary release notification after the CMv2 launch.
-@register_event_message("Resumed")
-def resumed():
-    cfg = get_config()
-    return markdown(
-        "🎉 ",
-        Bold("Curated Module is live!"),
-        nl(),
-        "Check the ",
-        TextLink("Curated Module UI", url=cfg.module_ui_url or ""),
-        " for operator workflows and current module details.",
-    )
 
 
 def _asset_amount(amount: str, asset: str) -> str:

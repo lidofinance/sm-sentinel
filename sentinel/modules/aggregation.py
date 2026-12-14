@@ -1,7 +1,7 @@
+import logging
 from abc import ABC, abstractmethod
 from collections.abc import Iterable
 from dataclasses import dataclass, replace
-import logging
 
 from sentinel.models import Event, EventNotification
 from sentinel.modules.distribution import (
@@ -70,16 +70,7 @@ class AggregationWindow:
     aggregation_key: "AggregationKey"
     start_block: int
     end_block: int
-    event_names: frozenset[str]
     events: tuple[Event, ...] = ()
-
-    def contains(self, block: int) -> bool:
-        return self.start_block <= block <= self.end_block
-
-    def with_event(self, event: Event) -> "AggregationWindow":
-        if any(stored_event.log_identity == event.log_identity for stored_event in self.events):
-            return self
-        return replace(self, events=(*self.events, event))
 
 
 @dataclass(frozen=True, slots=True)
@@ -99,8 +90,13 @@ class EventAggregator(ABC):
     @abstractmethod
     def aggregation_key(self, event: Event) -> AggregationKey: ...
 
-    @abstractmethod
-    def window_for(self, event: Event) -> AggregationWindow: ...
+    def window_for(self, event: Event) -> AggregationWindow:
+        return AggregationWindow(
+            group=self.group.name,
+            aggregation_key=self.aggregation_key(event),
+            start_block=event.block,
+            end_block=event.block + self.group.window_blocks - 1,
+        )
 
     @abstractmethod
     def aggregate(self, events: Iterable[Event]) -> list[EventNotification]: ...
@@ -115,15 +111,6 @@ class NodeOperatorEventAggregator(EventAggregator):
         return AggregationKey(
             kind="node_operator",
             value=str(event.args["nodeOperatorId"]),
-        )
-
-    def window_for(self, event: Event) -> AggregationWindow:
-        return AggregationWindow(
-            group=self.group.name,
-            aggregation_key=self.aggregation_key(event),
-            start_block=event.block,
-            end_block=event.block + self.group.window_blocks - 1,
-            event_names=self.event_names,
         )
 
     def aggregate(self, events: Iterable[Event]) -> list[EventNotification]:
@@ -150,15 +137,6 @@ class GlobalEventAggregator(EventAggregator):
 
     def aggregation_key(self, event: Event) -> AggregationKey:
         return AggregationKey.global_key()
-
-    def window_for(self, event: Event) -> AggregationWindow:
-        return AggregationWindow(
-            group=self.group.name,
-            aggregation_key=self.aggregation_key(event),
-            start_block=event.block,
-            end_block=event.block + self.group.window_blocks - 1,
-            event_names=self.event_names,
-        )
 
     def aggregate(self, events: Iterable[Event]) -> list[EventNotification]:
         source_events = tuple(self._ordered_events(events))
@@ -199,15 +177,6 @@ class DistributionReportAggregator(EventAggregator):
 
     def aggregation_key(self, event: Event) -> AggregationKey:
         return AggregationKey.global_key()
-
-    def window_for(self, event: Event) -> AggregationWindow:
-        return AggregationWindow(
-            group=self.group.name,
-            aggregation_key=self.aggregation_key(event),
-            start_block=event.block,
-            end_block=event.block,
-            event_names=self.event_names,
-        )
 
     def aggregate(self, events: Iterable[Event]) -> list[EventNotification]:
         source_events = tuple(
@@ -256,15 +225,6 @@ class OperatorGroupChangeAggregator(EventAggregator):
 
     def aggregation_key(self, event: Event) -> AggregationKey:
         return AggregationKey.global_key()
-
-    def window_for(self, event: Event) -> AggregationWindow:
-        return AggregationWindow(
-            group=self.group.name,
-            aggregation_key=self.aggregation_key(event),
-            start_block=event.block,
-            end_block=event.block + self.group.window_blocks - 1,
-            event_names=self.event_names,
-        )
 
     def aggregate(self, events: Iterable[Event]) -> list[EventNotification]:
         relevant_events = sorted(

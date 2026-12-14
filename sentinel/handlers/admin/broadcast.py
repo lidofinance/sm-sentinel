@@ -1,12 +1,12 @@
 import logging
-from typing import Iterable, TYPE_CHECKING
+from typing import TYPE_CHECKING, Iterable
 
 from telegram import InlineKeyboardButton, InlineKeyboardMarkup, Message, Update
 from telegram.error import BadRequest, TelegramError
 
+from sentinel.app.telegram_adapters import send_to_chats
 from sentinel.handlers.admin.common import admin_only
 from sentinel.handlers.state import Callback, States
-from sentinel.handlers.utils import resolve_target_chats_for_node_operators
 
 logger = logging.getLogger(__name__)
 
@@ -304,8 +304,7 @@ async def broadcast_all_confirm(update: Update, context: "BotContext") -> States
     await query.answer()
     preview_chat_id, preview_message_id = confirmation
 
-    bot_storage = context.bot_storage
-    targets = bot_storage.resolve_target_chats(bot_storage.node_operator_chats.ids())
+    targets = await context.runtime.subscriptions.targets()
     if not targets:
         await _delete_preview_by_reference(
             context,
@@ -360,8 +359,7 @@ async def broadcast_selected_confirm(update: Update, context: "BotContext") -> S
     await query.answer()
     preview_chat_id, preview_message_id = confirmation
     selected_snapshot = frozenset(selected)
-    bot_storage = context.bot_storage
-    targets = resolve_target_chats_for_node_operators(bot_storage, selected_snapshot)
+    targets = await context.runtime.subscriptions.targets(selected_snapshot)
     if not targets:
         await _delete_preview_by_reference(
             context,
@@ -406,19 +404,14 @@ async def _broadcast_copy_to_chats(
     preview_chat_id: int,
     preview_message_id: int,
 ) -> tuple[int, int]:
-    sent, failed = 0, 0
-    for chat_id in chats:
-        try:
-            await context.bot.copy_message(
-                chat_id=chat_id,
-                from_chat_id=preview_chat_id,
-                message_id=preview_message_id,
-            )
-            sent += 1
-        except Exception as exc:  # pragma: no cover - depends on Telegram runtime
-            logger.error("Broadcast error to %s: %s", chat_id, exc)
-            failed += 1
-    return sent, failed
+    async def copy(chat_id: int) -> None:
+        await context.bot.copy_message(
+            chat_id=chat_id,
+            from_chat_id=preview_chat_id,
+            message_id=preview_message_id,
+        )
+
+    return await send_to_chats(context.runtime.subscriptions, chats, copy)
 
 
 async def _edit_broadcast_prompt_message(

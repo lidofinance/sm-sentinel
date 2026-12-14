@@ -5,24 +5,24 @@ from pathlib import Path
 from typing import cast
 from urllib.parse import urlsplit
 
-from telegram import LinkPreviewOptions
+from telegram import LinkPreviewOptions, Update
 from telegram.constants import ParseMode
 from telegram.ext import AIORateLimiter, ApplicationBuilder, ContextTypes
+
 from sentinel.app.alertmanager import AlertmanagerWebhookServer
-from sentinel.app.alertmanager_storage import AlertmanagerOutbox, AlertmanagerPreferences
 from sentinel.app.application import SentinelApplication
 from sentinel.app.build_info import application_user_agent
-from sentinel.app.contracts import discover_contract_addresses, log_discovered_addresses
+from sentinel.app.chain_state import ChainState
+from sentinel.app.chats import Subscriptions
 from sentinel.app.context import BotContext
-from sentinel.app.chat_migration import ChatMigrationService
-from sentinel.app.database import SentinelDatabase
+from sentinel.app.contracts import discover_contract_addresses, log_discovered_addresses
+from sentinel.app.database import RuntimeIdentity, SentinelDatabase
+from sentinel.app.dry_run import DryRunDelivery
 from sentinel.app.health import HealthServer, HealthState
 from sentinel.app.logging import register_sensitive_environment, register_sensitive_values
 from sentinel.app.module_adapter import build_module_adapter_from_addresses
 from sentinel.app.runtime import BotRuntime
 from sentinel.app.secrets import load_environment_files
-from sentinel.app.storage import BotStorage, BotStorageCache, RuntimeIdentity, create_persistence
-from sentinel.app.storage_migrations import migrate_top_up_allocation_windows
 from sentinel.app.telegram_adapters import (
     TelegramNotificationHandler,
     TelegramNotificationSink,
@@ -30,71 +30,25 @@ from sentinel.app.telegram_adapters import (
 from sentinel.app.telegram_bot import SentinelBot
 from sentinel.chain import SharedChainConnection
 from sentinel.config import load_config_from_env, set_config
-from sentinel.utils import normalize_block_number
-from sentinel.handlers.errors import error_handler, build_error_callback
-from sentinel.services.alertmanager import AlertmanagerDeliveryService
-from sentinel.services.subscription import (
-    ModuleRuntimeSupervisor,
-)
+from sentinel.handlers.errors import build_error_callback, error_handler
 from sentinel.jobs import JobContext
+from sentinel.metrics import (
+    DEFAULT_METRICS,
+    MetricsHTTPXRequest,
+    RpcMetricsMiddleware,
+)
 from sentinel.rpc_provider import (
     FallbackAsyncWeb3,
     FallbackRequestProvider,
     FallbackSubscriptionProvider,
     RpcEndpointPool,
 )
-from sentinel.metrics import (
-    DEFAULT_METRICS,
-    MetricsHTTPXRequest,
-    RpcMetricsMiddleware,
+from sentinel.services.alertmanager import AlertmanagerDeliveryService
+from sentinel.services.subscription import (
+    ModuleRuntimeSupervisor,
 )
 
 logger = logging.getLogger(__name__)
-
-
-def _resolve_backfill_start_block(
-    configured_block: int | None,
-    persisted_block: object | None,
-) -> int:
-    if configured_block is not None:
-        return configured_block
-    if persisted_block is None:
-        return 0
-
-    checkpoint = normalize_block_number(persisted_block)
-    return checkpoint + 1 if checkpoint > 0 else 0
-
-
-async def _bind_persistence_runtime(
-    application: SentinelApplication,
-    runtime_identity: RuntimeIdentity,
-) -> None:
-    persistence = application.persistence
-    if persistence is None:
-        raise RuntimeError("Persistence is required for runtime identity binding")
-    if not runtime_identity.bind(application.bot_data):
-        return
-
-    await application.update_persistence()
-    await persistence.flush()
-    logger.info(
-        "Bound persistence to runtime identity",
-        extra={"runtime_identity": runtime_identity.to_dict()},
-    )
-
-
-async def _persist_initial_checkpoint(
-    application: SentinelApplication,
-    module_supervisor: ModuleRuntimeSupervisor,
-) -> int:
-    persistence = application.persistence
-    if persistence is None:
-        raise RuntimeError("Persistence is required for the initial chain checkpoint")
-
-    initial_checkpoint = await module_supervisor.establish_initial_checkpoint()
-    await application.update_persistence()
-    await persistence.flush()
-    return initial_checkpoint
 
 
 async def create_runtime() -> BotRuntime:
@@ -120,6 +74,7 @@ async def create_runtime() -> BotRuntime:
                 "filestorage_path": cfg.filestorage_path,
                 "block_batch_size": cfg.block_batch_size,
                 "admin_count": len(cfg.admin_ids),
+                "dry_run": cfg.dry_run,
                 "alertmanager_source_count": len(cfg.alertmanager_webhook_sources),
                 "secret_bundle_version": (None if secret_bundle is None else secret_bundle.version),
             },
@@ -174,8 +129,6 @@ async def create_runtime() -> BotRuntime:
         storage_path = Path(cfg.filestorage_path)
         storage_path.mkdir(parents=True, exist_ok=True)
 
-        persistence = create_persistence(storage_path)
-
         context_types = ContextTypes(context=BotContext)
         telegram_httpx_kwargs = {"headers": {"User-Agent": application_user_agent()}}
         bot = SentinelBot(
@@ -195,7 +148,6 @@ async def create_runtime() -> BotRuntime:
             .application_class(SentinelApplication)
             .bot(bot)
             .context_types(context_types)
-            .persistence(persistence)
             .build(),
         )
 
@@ -204,25 +156,30 @@ async def create_runtime() -> BotRuntime:
             addresses, rpc_provider, cfg.module_ui_url, chain
         )
 
-        storage_cache = BotStorageCache()
-
-        def storage() -> BotStorage:
-            return storage_cache.get(application.bot_data)
+        runtime_identity = RuntimeIdentity(
+            chain_id=chain_id,
+            module_address=addresses.module,
+            module_type=addresses.module_type,
+        )
+        database = SentinelDatabase(storage_path / "sentinel.sqlite3", runtime_identity)
+        state = ChainState(database)
+        subscriptions = Subscriptions(database)
 
         notification_sink = TelegramNotificationSink(application)
         module_supervisor = ModuleRuntimeSupervisor(
             create_subscription_w3,
             config=cfg,
-            chain=chain,
             health=health,
             module_adapter=module_adapter,
-            storage=storage,
+            state=state,
             emit_notification=notification_sink.emit,
             backfill_w3=backfill_provider,
         )
+        dry_run = DryRunDelivery(bot, subscriptions, cfg.admin_ids) if cfg.dry_run else None
         notification_handler = TelegramNotificationHandler(
             application,
             lambda: module_supervisor.event_messages,
+            dry_run=dry_run,
         )
         job_context = JobContext(
             config=cfg,
@@ -238,15 +195,6 @@ async def create_runtime() -> BotRuntime:
                 link_preview_options=LinkPreviewOptions(is_disabled=True),
             )
 
-        runtime_identity = RuntimeIdentity(
-            chain_id=chain_id,
-            module_address=addresses.module,
-            module_type=addresses.module_type,
-        )
-        database = SentinelDatabase(storage_path / "sentinel.sqlite3", runtime_identity)
-        chat_migrations = ChatMigrationService(
-            application, database, repositories=(AlertmanagerOutbox, AlertmanagerPreferences)
-        )
         alertmanager_service = AlertmanagerDeliveryService(
             metrics=DEFAULT_METRICS.alertmanager,
             source_ids=frozenset(source.source_id for source in cfg.alertmanager_webhook_sources),
@@ -254,9 +202,8 @@ async def create_runtime() -> BotRuntime:
             explorers=cfg.explorers,
             module_adapter=module_adapter,
             database=database,
-            chat_migrations=chat_migrations,
-            resolve_chats=lambda operator_id: storage().resolve_target_chats({operator_id}),
             send_message=send_alert_message,
+            dry_run=dry_run,
         )
         alertmanager_server = AlertmanagerWebhookServer(
             metrics=DEFAULT_METRICS.alertmanager,
@@ -275,8 +222,8 @@ async def create_runtime() -> BotRuntime:
             health=health,
             health_server=health_server,
             heartbeat_task=heartbeat_task,
-            runtime_identity=runtime_identity,
-            chat_migrations=chat_migrations,
+            chain_state=state,
+            subscriptions=subscriptions,
             alertmanager_service=alertmanager_service,
             alertmanager_server=alertmanager_server,
             database=database,
@@ -311,74 +258,51 @@ async def _run(runtime: BotRuntime) -> None:
     if updater is None:
         raise RuntimeError("Application updater is not configured; cannot start polling")
 
-    await application.initialize()
-    await application.start()
-    application.add_error_handler(error_handler)
-
     heartbeat_task = runtime.heartbeat_task
     module_supervisor_task: asyncio.Task[None] | None = None
     worker: asyncio.Task[None] | None = None
     polling_started = False
+    started = False
     try:
-        await _bind_persistence_runtime(application, runtime.runtime_identity)
-        await runtime.database.open()
-        await runtime.chat_migrations.recover()
-        persisted_block = application.bot_data.get("block")
-        # PTB replaces bot_data during initialize(). Bind scrapes to the restored storage.
-        storage = module_supervisor.ensure_state_containers()
-        migrate_top_up_allocation_windows(storage.aggregation_windows)
+        await application.initialize()
+        await runtime.database.open(application.bot.id)
+        state = runtime.chain_state
+        await state.load()
         DEFAULT_METRICS.chain.bind(
-            health=runtime.health, processed_block=lambda: storage.block.value
+            health=runtime.health, processed_block=lambda: state.processed_block or 0
         )
-        DEFAULT_METRICS.aggregation.bind(lambda: len(storage.aggregation_windows.pending()))
+        DEFAULT_METRICS.aggregation.bind(lambda: state.pending_windows)
+        await application.start()
+        started = True
+        application.add_error_handler(error_handler)
         runtime.health.mark_warmup_started()
         try:
             await runtime.module_adapter.warm_up()
         except Exception as exc:
             runtime.health.mark_warmup_failed(exc)
-            logger.warning("Failed to warm up module adapter cache", exc_info=True)
+            # Synchronous subscription validation requires a real operator count.
+            raise
         else:
             runtime.health.mark_warmup_complete()
 
-        application.bot_data["admin_ids"] = cfg.admin_ids
-
-        block_from = _resolve_backfill_start_block(
-            cfg.block_from,
-            persisted_block,
-        )
-
-        logger.info(
-            "Bot started. Backfill start block: %s",
-            block_from,
-        )
-
         error_callback = build_error_callback(application)
-        await updater.start_polling(error_callback=error_callback)
+        await updater.start_polling(
+            error_callback=error_callback,
+            allowed_updates=[
+                Update.MESSAGE,
+                Update.CHANNEL_POST,
+                Update.CALLBACK_QUERY,
+                Update.MY_CHAT_MEMBER,
+            ],
+        )
         polling_started = True
         runtime.health.mark_polling_started()
         module_supervisor.setup_signal_handlers(asyncio.get_running_loop())
 
-        # Start the live subscription first, then backfill up to a post-subscribe head.
-        # This avoids missing blocks mined while historical catch-up is running.
         module_supervisor_task = asyncio.create_task(module_supervisor.subscribe())
+        # Recovery jobs must see the completed catch-up, including any reconnects.
         await _wait_for_subscription_start(module_supervisor, module_supervisor_task)
-
-        if block_from == 0:
-            initial_checkpoint = await _persist_initial_checkpoint(
-                application,
-                module_supervisor,
-            )
-            logger.info(
-                "Historical backfill skipped. Initial checkpoint established at block: %s",
-                initial_checkpoint,
-            )
-
         runtime.health.mark_startup_complete()
-        if block_from != 0:
-            runtime.health.mark_catchup_started()
-            await module_supervisor.catch_up_from(block_from)
-            runtime.health.mark_catchup_complete()
-
         await job_context.schedule(application)
 
         if cfg.alertmanager_webhook_sources:
@@ -424,7 +348,8 @@ async def _run(runtime: BotRuntime) -> None:
                 await module_supervisor.close()
                 if polling_started:
                     await updater.stop()
-                await application.stop()
+                if started:
+                    await application.stop()
                 await runtime.chain.close()
                 await application.shutdown()
                 runtime.health_server.stop()

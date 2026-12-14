@@ -1,40 +1,9 @@
 import dataclasses
 from collections.abc import Awaitable, Callable
-from typing import TYPE_CHECKING, Annotated, Any
+from typing import TYPE_CHECKING, Any
 
 from eth_typing import ChecksumAddress
-from eth_utils import to_checksum_address
 from hexbytes import HexBytes
-from pydantic import AfterValidator, BaseModel, BeforeValidator, ConfigDict, Field, field_serializer
-
-
-class EventRecord(BaseModel):
-    """Persisted event shape; Web3 runtime events remain ordinary dataclasses."""
-
-    model_config = ConfigDict(strict=True, arbitrary_types_allowed=True, extra="ignore")
-
-    event: str
-    args: dict[str, Any]
-    block: int = Field(strict=False)
-    tx: Annotated[HexBytes, BeforeValidator(HexBytes)]
-    address: Annotated[ChecksumAddress, AfterValidator(to_checksum_address)]
-    log_index: int = Field(strict=False)
-    transaction_index: int = Field(strict=False)
-
-    @field_serializer("tx")
-    def serialize_tx(self, value: HexBytes) -> str:
-        return value.to_0x_hex()
-
-    def to_event(self) -> "Event":
-        return Event(
-            event=self.event,
-            args=self.args,
-            block=self.block,
-            tx=self.tx,
-            address=self.address,
-            log_index=self.log_index,
-            transaction_index=self.transaction_index,
-        )
 
 
 @dataclasses.dataclass
@@ -63,21 +32,6 @@ class Event:
             self.tx.to_0x_hex(),
             self.log_index,
         )
-
-    def to_dict(self) -> dict[str, Any]:
-        return {
-            "event": self.event,
-            "args": dict(self.args),
-            "block": int(self.block),
-            "tx": self.tx.to_0x_hex(),
-            "address": str(self.address),
-            "log_index": int(self.log_index),
-            "transaction_index": int(self.transaction_index),
-        }
-
-    @classmethod
-    def from_dict(cls, record: dict[str, Any]) -> "Event":
-        return EventRecord.model_validate(record).to_event()
 
 
 @dataclasses.dataclass
@@ -121,27 +75,43 @@ class EventNotification:
         return f"{self.event}({args})"
 
 
-@dataclasses.dataclass
+if TYPE_CHECKING:
+    from sentinel.modules.aggregation import AggregationGroup
+    from sentinel.modules.base import BaseModuleAdapter
+    from sentinel.notifications import NotificationPlan
+
+# Unbound methods on the module's message engine and adapter, respectively.
+NotificationHandlerFn = Callable[
+    [Any, EventNotification],
+    Awaitable["NotificationPlan | str | None"],
+]
+StateHandlerFn = Callable[[Any, Event], Awaitable[None]]
+EventPredicate = Callable[["BaseModuleAdapter", Event], bool]
+
+
+@dataclasses.dataclass(frozen=True, slots=True)
 class EventHandler:
-    """Dataclass to represent an event handler."""
+    """Apply raw logs immediately. Render a notification only after any buffering."""
 
     event: str
-    handler: "EventHandlerFn"
+    notification: NotificationHandlerFn | None = None
+    update_state: StateHandlerFn | None = None
+    predicate: EventPredicate | None = None
     aggregation_group: "AggregationGroup | None" = None
     digest_name: str | None = None
+    notification_disabled: bool = False
 
     def __post_init__(self) -> None:
+        if self.notification is None:
+            if self.update_state is None:
+                raise ValueError(f"Event {self.event!r} has no handler")
+            if self.aggregation_group is not None or self.digest_name is not None:
+                raise ValueError(f"State-only event {self.event!r} cannot be buffered")
         if self.aggregation_group is not None and self.digest_name is not None:
             raise ValueError(
                 f"Event {self.event!r} cannot use both aggregation and digest buffering"
             )
 
-
-if TYPE_CHECKING:
-    from sentinel.modules.aggregation import AggregationGroup
-    from sentinel.notifications import NotificationPlan
-
-EventHandlerFn = Callable[
-    [Any, EventNotification],
-    Awaitable["NotificationPlan | str | None"],
-]
+    @property
+    def enabled_notification(self) -> NotificationHandlerFn | None:
+        return None if self.notification_disabled else self.notification

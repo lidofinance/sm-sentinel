@@ -19,6 +19,7 @@ class Callback(StrEnum):
     FOLLOWED_EVENTS = "3"
     BACK = "4"
     ADMIN = "5"
+    ADMIN_DRY_RUN = "admin_dry_run"
     ADMIN_SUBSCRIPTIONS = "6"
     ADMIN_BROADCAST = "7"
     ADMIN_BROADCAST_ALL = "8"

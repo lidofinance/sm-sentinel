@@ -3,13 +3,13 @@ from dataclasses import dataclass
 from typing import TYPE_CHECKING
 
 from sentinel.config import Config
-from sentinel.app.storage import RuntimeIdentity
 
 if TYPE_CHECKING:
-    from sentinel.app.chat_migration import ChatMigrationService
-    from sentinel.app.database import SentinelDatabase
     from sentinel.app.alertmanager import AlertmanagerWebhookServer
     from sentinel.app.application import SentinelApplication
+    from sentinel.app.chain_state import ChainState
+    from sentinel.app.chats import Subscriptions
+    from sentinel.app.database import SentinelDatabase
     from sentinel.app.health import HealthServer, HealthState
     from sentinel.app.telegram_adapters import TelegramNotificationHandler
     from sentinel.chain import SharedChainConnection
@@ -31,11 +31,11 @@ class BotRuntime:
     health: "HealthState"
     health_server: "HealthServer"
     heartbeat_task: Task[None]
-    runtime_identity: RuntimeIdentity
+    chain_state: "ChainState"
     alertmanager_service: "AlertmanagerDeliveryService"
     alertmanager_server: "AlertmanagerWebhookServer"
     database: "SentinelDatabase"
-    chat_migrations: "ChatMigrationService"
+    subscriptions: "Subscriptions"
 
     @property
     def config(self) -> Config:

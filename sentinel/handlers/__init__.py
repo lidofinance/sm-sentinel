@@ -25,9 +25,14 @@ from sentinel.handlers.admin import (
 from sentinel.handlers.state import Callback, States
 
 
-def build_conversation_handler() -> ConversationHandler:
+def build_conversation_handler(*, dry_run: bool = False) -> ConversationHandler:
     text_without_commands = filters.TEXT & ~filters.COMMAND
     broadcast_message = filters.ALL & ~filters.COMMAND
+    admin_actions = []
+    if dry_run:
+        admin_actions.append(
+            CallbackQueryHandler(admin_menu, pattern=f"^{Callback.ADMIN_DRY_RUN}:[01]$")
+        )
     return ConversationHandler(
         entry_points=[
             CommandHandler("start", start.start),
@@ -89,6 +94,7 @@ def build_conversation_handler() -> ConversationHandler:
                 CallbackQueryHandler(start.start_over, pattern="^" + Callback.BACK.value + "$"),
             ],
             States.ADMIN: [
+                *admin_actions,
                 CallbackQueryHandler(start.start_over, pattern="^" + Callback.BACK.value + "$"),
                 CallbackQueryHandler(
                     subscriptions, pattern="^" + Callback.ADMIN_SUBSCRIPTIONS.value + "$"
@@ -137,11 +143,11 @@ def build_conversation_handler() -> ConversationHandler:
 def register_handlers(runtime: BotRuntime) -> None:
     application: Application = runtime.application
 
-    conversation_handler = build_conversation_handler()
+    conversation_handler = build_conversation_handler(dry_run=runtime.config.dry_run)
 
     application.add_handler(
         ChatMemberHandler(tracking.track_chats, ChatMemberHandler.MY_CHAT_MEMBER)
     )
-    application.add_handler(conversation_handler)
     application.add_handler(MessageHandler(filters.StatusUpdate.MIGRATE, tracking.chat_migration))
+    application.add_handler(conversation_handler)
     runtime.notification_handler.register_handlers()

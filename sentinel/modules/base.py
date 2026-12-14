@@ -1,4 +1,4 @@
-from collections.abc import Callable
+from collections.abc import Mapping
 from dataclasses import dataclass
 import logging
 from typing import TYPE_CHECKING, Any, ClassVar
@@ -11,11 +11,10 @@ from sentinel.module_types import ModuleType
 from sentinel.modules.texts import BotTexts
 
 if TYPE_CHECKING:
-    from sentinel.models import Event
+    from sentinel.models import Event, EventHandler
     from sentinel.modules.aggregation import EventAggregator
     from sentinel.modules.event_engine import EventMessageEngineBase
 
-EventPredicate = Callable[["Event"], bool]
 logger = logging.getLogger(__name__)
 
 
@@ -24,7 +23,6 @@ class EventSource:
     name: str
     address: ChecksumAddress
     event_names: frozenset[str] | None = None
-    predicate: EventPredicate | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -54,16 +52,19 @@ class BaseModuleAdapter:
         self.chain = chain
         self.module_ui_url = module_ui_url
         self._staking_module_id = addresses.staking_module_id
-        self._node_operators_count_cache: int | None = None
+        self.operator_snapshot_block: int | None = None
+        self._operator_count = 0
 
-    def catalog_events(self) -> set[str]:
+    @property
+    def event_handlers(self) -> Mapping[str, "EventHandler"]:
         raise NotImplementedError
 
-    def notifiable_events(self) -> set[str]:
-        return self.catalog_events()
-
-    def side_effect_events(self) -> set[str]:
-        return set()
+    def catalog_events(self) -> set[str]:
+        return {
+            name
+            for name, handler in self.event_handlers.items()
+            if handler.enabled_notification is not None
+        }
 
     def event_sources(self) -> tuple[EventSource, ...]:
         raise NotImplementedError
@@ -80,18 +81,36 @@ class BaseModuleAdapter:
     def build_event_messages(self) -> "EventMessageEngineBase":
         raise NotImplementedError
 
-    async def is_valid_operator_id(self, operator_id: int) -> bool:
-        return 0 <= operator_id < await self.node_operators_count()
+    async def warm_up(self) -> None:
+        """Read the operator directory at one block before Telegram starts polling."""
+        async with self.chain as w3:
+            block = await w3.eth.get_block_number()
+            count = await self.contracts.module.functions.getNodeOperatorsCount().call(
+                block_identifier=block
+            )
+            # Registration can occur between address discovery and this snapshot.
+            if self._staking_module_id is None:
+                await self.refresh_staking_module_id(block=block)
+            await self._load_operator_names(block, count)
+            self._operator_count = count
+            self.operator_snapshot_block = block
 
-    async def node_operators_count(self) -> int:
-        if self._node_operators_count_cache is not None:
-            return self._node_operators_count_cache
-        async with self.chain:
-            self._node_operators_count_cache = await self._fetch_node_operators_count()
-        return self._node_operators_count_cache
+    async def _load_operator_names(self, block: int, count: int) -> None:
+        """Only modules with an operator registry need to load names."""
 
-    async def _fetch_node_operators_count(self) -> int:
-        return await self.contracts.module.functions.getNodeOperatorsCount().call()
+    async def update_operator_count(self, event: "Event") -> None:
+        if self._after_snapshot(event) and event.address.lower() == self.addresses.module.lower():
+            self._operator_count = max(self._operator_count, int(event.args["nodeOperatorId"]) + 1)
+
+    async def discover_module_id(self, event: "Event") -> None:
+        if event.address.lower() == self.addresses.module.lower():
+            await self.refresh_staking_module_id(block=event.block)
+
+    def _after_snapshot(self, event: "Event") -> bool:
+        return self.operator_snapshot_block is None or event.block > self.operator_snapshot_block
+
+    def is_valid_operator_id(self, operator_id: int) -> bool:
+        return 0 <= operator_id < self._operator_count
 
     @property
     def staking_module_id(self) -> int | None:
@@ -101,13 +120,15 @@ class BaseModuleAdapter:
     def staking_module_id_matches(self, event: "Event") -> bool:
         return event.args["stakingModuleId"] == self.staking_module_id
 
-    async def refresh_staking_module_id(self) -> None:
+    async def refresh_staking_module_id(self, *, block: int | str = "latest") -> None:
         if self._staking_module_id is not None:
             return
 
         try:
             async with self.chain:
-                modules = await self.contracts.staking_router.functions.getStakingModules().call()
+                modules = await self.contracts.staking_router.functions.getStakingModules().call(
+                    block_identifier=block
+                )
         except Exception:
             logger.warning(
                 "Failed to refresh %s staking module ID", self.module_name, exc_info=True
@@ -121,21 +142,12 @@ class BaseModuleAdapter:
         self._staking_module_id = module_id
         logger.info("Discovered %s staking module ID: %s", self.module_name, module_id)
 
-    async def node_operator_label(self, operator_id: int) -> str:
-        return f"#{operator_id}"
+    def node_operator_label(self, operator_id: int) -> str:
+        name = self.node_operator_name(operator_id)
+        return f"#{operator_id} - {name}" if name else f"#{operator_id}"
 
-    def cached_node_operator_name(self, operator_id: int) -> str | None:
-        """Return a known operator name without accessing the chain."""
+    def node_operator_name(self, operator_id: int) -> str | None:
         return None
 
-    async def node_operator_options(self) -> tuple[NodeOperatorOption, ...]:
+    def node_operator_options(self) -> tuple[NodeOperatorOption, ...]:
         return ()
-
-    def remember_node_operator_added(self, operator_id: int) -> None:
-        self._node_operators_count_cache = max(
-            self._node_operators_count_cache or 0,
-            operator_id + 1,
-        )
-
-    async def warm_up(self) -> None:
-        return None
