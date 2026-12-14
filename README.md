@@ -31,6 +31,11 @@ Also consider privacy concerns when using a public instance.
 
 ## Running your own instance 
 
+**Upgrading an existing instance?** Stop the previous process and back up the entire
+storage directory. Start the new image with the same bot and volume. [Revision 0004](docs/storage-plan.md)
+automatically imports the old Telegram state into `FILESTORAGE_PATH/sentinel.sqlite3`.
+Keep one trusted directory per bot.
+
 First, you need to create a bot on Telegram. You can do this by talking to the [BotFather](https://t.me/botfather).
 
 Then, create a `.env` by copying the sample matching the module and network you want to monitor:
@@ -121,7 +126,8 @@ the setting uses its default.
 Pass the `BLOCK_FROM` environment variable to specify the block the bot should start monitoring events from.
 Note that this may result in duplicate events if you set it to a block that the bot has already processed before.
 `BLOCK_FROM=0` allows you to skip processing past blocks and always start from the head.
-In general, you don't need to set this variable.
+By default Sentinel resumes at the block after the last committed checkpoint. A fresh
+instance starts at the head and commits the preceding block before marking startup complete.
 
 `BLOCK_BATCH_SIZE` controls how many blocks are fetched per RPC request when processing historical events.
 The default value is `10000`.
@@ -163,6 +169,9 @@ Admins can broadcast messages via the in-bot Admin panel:
 - Open `Admin` → `Broadcast`.
 - Choose `All subscribers` to send a message to every chat subscribed to any node operator, then enter your message.
 - Or choose `By node operator` and enter comma-separated node operator IDs (e.g., `1,2,3`), then enter your message.
+
+Unconfirmed broadcasts expire when the process restarts. Membership, follows and
+notification settings survive restarts.
 
 ### Dry run with Telegram previews
 

@@ -6,12 +6,11 @@ import pytest
 from alembic.autogenerate import compare_metadata
 from alembic.migration import MigrationContext
 from alembic.util.exc import CommandError
-from sqlalchemy import text
-
-from sentinel.app.database_models import Base
-from sentinel.app.storage import RuntimeIdentityMismatch
-from sentinel.module_types import ModuleType
 from sentinel.app.alertmanager_storage import AlertmanagerOutbox
+from sentinel.app.database import RuntimeIdentityMismatch
+from sentinel.app.database_models import Base
+from sentinel.module_types import ModuleType
+from sqlalchemy import text
 
 
 async def test_shared_database_namespaces_outbox_and_preserves_other_tables(database_factory):
@@ -25,7 +24,7 @@ async def test_shared_database_namespaces_outbox_and_preserves_other_tables(data
             "another subsystem",
         )
         assert await AlertmanagerOutbox(session).pending_count() == 1
-        assert await session.scalar(text("SELECT version_num FROM alembic_version")) == "0003"
+        assert await session.scalar(text("SELECT version_num FROM alembic_version")) == "0004"
 
 
 @pytest.mark.parametrize("rollback", [True, False])
@@ -48,7 +47,7 @@ async def test_outbox_and_other_state_share_one_transaction(database_factory, ro
     except AbortTransaction:
         pass
     await database.close()
-    await database.open()
+    await database.open(123)
     expected = 0 if rollback else 1
     async with database.session() as session:
         assert await session.scalar(text("SELECT COUNT(*) FROM example_checkpoint")) == expected
@@ -104,7 +103,7 @@ async def test_unknown_database_revision_is_rejected(database_factory):
         )
     await database.close()
     with pytest.raises(CommandError, match="Can't locate revision"):
-        await database.open()
+        await database.open(123)
     with sqlite3.connect(database.path) as connection:
         assert connection.execute("SELECT version_num FROM alembic_version").fetchone() == (
             "unknown_future_revision",
@@ -170,6 +169,7 @@ async def test_failed_initial_migration_preserves_unversioned_data(database_fact
 
 async def test_wrong_identity_is_rejected_before_any_migration(database_factory, monkeypatch):
     from unittest.mock import Mock
+
     from sentinel.app import database as database_module
 
     original = await database_factory()
@@ -187,7 +187,7 @@ async def test_existing_database_with_missing_identity_is_not_claimed(database_f
         await session.execute(text("DELETE FROM runtime_identity"))
     await database.close()
     with pytest.raises(RuntimeIdentityMismatch):
-        await database.open()
+        await database.open(123)
     with sqlite3.connect(database.path) as connection:
         assert connection.execute("SELECT * FROM runtime_identity").fetchall() == []
 
@@ -224,9 +224,14 @@ async def test_cli_cannot_initialize_database_but_can_upgrade_bound_database(
             "INSERT INTO alertmanager_disabled_sources VALUES (?, ?)",
             [(100, "evm"), (-200, "other")],
         )
-    await database.open()
+    # A standalone CLI lacks the verified Telegram identity. Even 0003 must roll back.
+    with pytest.raises(CommandError, match="Start Sentinel"):
+        await asyncio.to_thread(command.upgrade, config, "head")
+    with sqlite3.connect(path) as connection:
+        assert connection.execute("SELECT version_num FROM alembic_version").fetchone() == ("0002",)
+    await database.open(123)
     async with database.session() as session:
-        assert await session.scalar(text("SELECT version_num FROM alembic_version")) == "0003"
+        assert await session.scalar(text("SELECT version_num FROM alembic_version")) == "0004"
         assert await AlertmanagerOutbox(session).pending_count() == 1
         assert (await session.execute(text("SELECT * FROM chat_migrations"))).all() == []
         assert (
@@ -247,6 +252,6 @@ async def test_cli_cannot_initialize_database_but_can_upgrade_bound_database(
     await asyncio.to_thread(command.downgrade, config, "base")
     with sqlite3.connect(path) as connection:
         assert connection.execute(
-            "SELECT name FROM sqlite_master WHERE type='table'"
+            "SELECT name FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%'"
         ).fetchall() == [("alembic_version",)]
         assert connection.execute("SELECT * FROM alembic_version").fetchall() == []

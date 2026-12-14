@@ -4,14 +4,14 @@ These are the core guidelines for working in this repository.
 
 ## Project Structure & Modules
 - `sentinel/main.py`: CLI entrypoint; asserts event mappings and hands off to the runtime bootstrapper.
-- `sentinel/app/`: Runtime wiring (bootstrap, runtime container, context, persistence helpers).
+- `sentinel/app/`: Runtime wiring (bootstrap, runtime container, context, SQLite operations).
 - `sentinel/handlers/`: Telegram handlers grouped by domain (`admin/`, `start.py`, `tracking.py`, etc.).
 - `sentinel/services/`: Long-running services such as the Web3 subscription layer.
 - `sentinel/jobs.py`, `rpc.py`, `models.py`: Scheduled jobs, RPC subscriptions, and ABI bindings.
 - `sentinel/modules/<module>/events.py`, `sentinel/modules/<module>/texts.py`: Module-specific event definitions and message templates.
 - `tests/`: Pytest suite (unit/async tests, mocks).
 - `abi/`: Contract ABIs loaded by the app.
-- `.storage/`: Local persistence for Telegram state (mounted as a volume in Docker).
+- `.storage/`: SQLite state for one bot (mounted as a volume in Docker).
 - `Dockerfile`, `docker-compose*.yml`: Containerization and local orchestration.
 - `.env.sample.*`: Example environment files. Copy to `.env` for local runs.
 
@@ -44,7 +44,7 @@ These are the core guidelines for working in this repository.
 ## Security & Configuration
 - Never commit secrets. Use `.env` locally; base it on `.env.sample.*`.
 - Key envs: `TOKEN`, `WEB3_SOCKET_PROVIDERS`, `MODULE_ADDRESS`, and URLs (`ETHERSCAN_URL`, `BEACONCHAIN_URL`, `MODULE_UI_URL`).
-- Persistence path is `.storage/persistence.pkl` (mounted volume in Docker).
+- The SQLite path is `FILESTORAGE_PATH/sentinel.sqlite3`. Only [Alembic revision 0004](docs/storage-plan.md) may read a trusted legacy pickle during startup.
 - Admins: `ADMIN_IDS` (comma- or space-separated Telegram user IDs) to restrict admin-only commands.
 
 # Agents Guide
@@ -59,9 +59,9 @@ This document captures practical conventions for working with this repo using ag
 
 ## Runtime & Handlers
 - Use `app.bootstrap.create_runtime()` to wire the bot: attach new dependencies to `BotRuntime` instead of global singletons.
-- Access runtime utilities from handlers through `BotContext` (`context.runtime`, `context.bot_storage`, etc.).
+- Access runtime utilities from handlers through `BotContext`. Use `context.runtime.subscriptions` for chat routing, migrations and source settings. Keep SQLAlchemy sessions out of Telegram handlers and delivery adapters.
 - Register new handlers in `handlers/__init__.py` so they are picked up during `register_handlers(runtime)`.
-- Prefer pure handler helpers; persist side-effects with the storage helpers in `app.storage`.
+- Keep durable state in SQLite. Use `app.chats` and `app.chain_state` for storage operations. Finish transactions before network calls. PTB `user_data` is for ephemeral interactions.
 
 ## Data Models
 - Use Pydantic for external data contracts that need structured parsing and validation. Make coercion and unknown-field handling explicit; do not expose raw validation inputs in HTTP errors or logs.

@@ -3,12 +3,7 @@ from unittest.mock import AsyncMock, Mock
 
 import pytest
 from hexbytes import HexBytes
-from telegram.constants import ParseMode
-from telegram.error import BadRequest
-from telegram.ext import ExtBot
-
 from sentinel.app.dry_run import DryRunDelivery
-from sentinel.app.storage import BotStorage
 from sentinel.app.telegram_adapters import TelegramNotificationHandler
 from sentinel.app.telegram_bot import SentinelBot
 from sentinel.config import load_config_from_env
@@ -17,6 +12,9 @@ from sentinel.handlers.admin import admin_menu
 from sentinel.handlers.state import Callback, States
 from sentinel.models import Event, EventNotification
 from sentinel.notifications import NotificationPlan
+from telegram.constants import ParseMode
+from telegram.error import BadRequest
+from telegram.ext import ExtBot
 
 
 def test_dry_run_requires_explicit_deployment_setting(monkeypatch):
@@ -35,9 +33,9 @@ def test_dry_run_requires_explicit_deployment_setting(monkeypatch):
     "enabled,admin,private",
     [(True, True, True), (True, False, True), (True, True, False), (False, True, True)],
 )
-async def test_admin_opt_in_requires_flag_and_private_admin_chat(enabled, admin, private):
-    data = {}
-    storage = BotStorage(data)
+async def test_admin_opt_in_requires_flag_and_private_admin_chat(
+    enabled, admin, private, subscriptions
+):
     texts = SimpleNamespace(
         ADMIN_MENU_TEXT="Admin",
         ADMIN_BUTTON_SUBSCRIPTIONS="Subscriptions",
@@ -47,10 +45,10 @@ async def test_admin_opt_in_requires_flag_and_private_admin_chat(enabled, admin,
     )
     context = SimpleNamespace(
         runtime=SimpleNamespace(
-            config=SimpleNamespace(dry_run=enabled), module_adapter=SimpleNamespace(texts=texts)
+            config=SimpleNamespace(dry_run=enabled, admin_ids={42} if admin else set()),
+            subscriptions=subscriptions,
+            module_adapter=SimpleNamespace(texts=texts),
         ),
-        application=SimpleNamespace(bot_data={"admin_ids": {42} if admin else set()}),
-        bot_storage=storage,
         bot=AsyncMock(),
     )
     user = SimpleNamespace(id=42)
@@ -72,8 +70,8 @@ async def test_admin_opt_in_requires_flag_and_private_admin_chat(enabled, admin,
     assert any(h.pattern.match(query.data) for h in actions) == enabled
     await admin_menu(update, context)
     allowed = enabled and admin and private
-    assert BotStorage(data).dry_run_chats.all() == ({42} if allowed else set())
-    assert storage.actual_chat_ids() == set()
+    assert await subscriptions.preview_setting(42) is allowed
+    assert await subscriptions.targets() == set()
     if admin and private:
         markup = query.edit_message_text.await_args.kwargs["reply_markup"]
         assert (
@@ -83,29 +81,37 @@ async def test_admin_opt_in_requires_flag_and_private_admin_chat(enabled, admin,
     if allowed:
         query.data = "admin_dry_run:0"
         await admin_menu(update, context)
-        assert not storage.dry_run_chats.all()
+        assert not await subscriptions.preview_setting(42)
+
+
+async def test_preview_opt_in_does_not_create_membership_or_override_departure(subscriptions):
+    await subscriptions.preview_setting(42, True)
+    assert await subscriptions.active_chats() == set()
+    assert await subscriptions.preview_chats() == {42}
+    await subscriptions.membership(42, "private", False)
+    assert await subscriptions.preview_chats() == set()
+    await subscriptions.membership(42, "private", True)
+    assert await subscriptions.preview_chats() == {42}
 
 
 @pytest.fixture
-def scenario(monkeypatch):
-    storage = BotStorage(
-        {
-            "user_ids": {1, 2, 3},
-            "no_ids_to_chats": {"1": {1, 2, 99}, "2": {2, 3}},
-            "dry_run_chats": {42, 43},
-        }
-    )
+async def scenario(monkeypatch, subscriptions):
+    for chat, ops in ((1, ["1"]), (2, ["1", "2"]), (3, ["2"]), (99, ["1"])):
+        await subscriptions.follow(chat, "private", ops)
+    await subscriptions.membership(99, "private", False)
+    for chat in (42, 43):
+        await subscriptions.preview_setting(chat, True)
     sent = AsyncMock(return_value=SimpleNamespace(message_id=7, is_topic_message=False))
     monkeypatch.setattr(ExtBot, "send_message", sent)
     bot = SentinelBot("123:TEST")
     engine = SimpleNamespace(get_notification_plan=AsyncMock())
     handler = TelegramNotificationHandler(
-        SimpleNamespace(), lambda: engine, dry_run=DryRunDelivery(bot, lambda: storage, {42})
+        SimpleNamespace(), lambda: engine, dry_run=DryRunDelivery(bot, subscriptions, {42})
     )
     event = EventNotification(
         tuple(Event("Keys", {}, block, HexBytes("0xff"), "0x1", 0, 0) for block in (101, 105))
     )
-    context = SimpleNamespace(bot_storage=storage, bot=bot)
+    context = SimpleNamespace(runtime=SimpleNamespace(subscriptions=subscriptions), bot=bot)
     return SimpleNamespace(handler=handler, context=context, event=event, sent=sent, engine=engine)
 
 
@@ -149,7 +155,7 @@ async def test_preview_uses_all_operators_and_reports_actual_routing(scenario, p
 
 
 async def test_dry_run_without_opt_in_still_renders_unfollowed_events(scenario):
-    scenario.context.bot_storage.dry_run_chats.remove(42)
+    await scenario.context.runtime.subscriptions.preview_setting(42, False)
     render = Mock(return_value=("zero",))
     scenario.engine.get_notification_plan.return_value = NotificationPlan.per_chat([9], render)
     await scenario.handler.handle_event_log(scenario.event, scenario.context)
@@ -185,7 +191,7 @@ async def test_dry_run_reports_failures_without_raw_errors(scenario, render_fail
 
 
 async def test_subscriptions_work_without_an_admin_watching(scenario):
-    scenario.context.bot_storage.dry_run_chats.remove(42)
+    await scenario.context.runtime.subscriptions.preview_setting(42, False)
     scenario.engine.get_notification_plan.return_value = NotificationPlan.broadcast_to_operators(
         "test", [1]
     )
@@ -194,9 +200,7 @@ async def test_subscriptions_work_without_an_admin_watching(scenario):
 
 
 async def test_admin_subscription_is_independent_from_preview_and_report(scenario):
-    storage = scenario.context.bot_storage
-    storage.users.add(42)
-    storage.node_operator_chats.subscribe("9", 42)
+    await scenario.context.runtime.subscriptions.follow(42, "private", ["9"])
     scenario.engine.get_notification_plan.return_value = NotificationPlan.broadcast_to_operators(
         "test", [9]
     )

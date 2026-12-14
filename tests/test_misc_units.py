@@ -1,11 +1,10 @@
 import asyncio
 import os
 from types import SimpleNamespace
-from unittest.mock import AsyncMock
-from unittest.mock import patch
+from unittest.mock import AsyncMock, patch
 
-from hexbytes import HexBytes
 import pytest
+from hexbytes import HexBytes
 from web3.types import FilterParams
 
 
@@ -26,58 +25,9 @@ def test_event_readable_string():
     assert "a=1" in s and "b=2" in s
 
 
-def test_main_subscription_helpers_counts():
-    from sentinel.handlers.utils import get_active_subscription_counts, get_subscription_totals
-    from sentinel.app.storage import BotStorage
-
-    bot_data = {
-        "user_ids": {1},
-        "group_ids": {2},
-        "channel_ids": {3},
-        "no_ids_to_chats": {
-            "10": {1, 2},  # one user, one group
-            "20": {2, 4},  # one group, one inactive
-        },
-    }
-
-    storage = BotStorage(bot_data)
-    counts = get_active_subscription_counts(storage)
-    assert counts["10"]["total"] == 2
-    assert counts["10"]["users"] == 1
-    assert counts["10"]["groups"] == 1
-    assert counts["10"]["channels"] == 0
-
-    assert counts["20"]["total"] == 1
-    assert counts["20"]["users"] == 0
-    assert counts["20"]["groups"] == 1
-    assert counts["20"]["channels"] == 0
-
-    subscribers, node_operators = get_subscription_totals(storage)
-    assert subscribers == 2  # chat ids 1 and 2 are active across all NOs
-    assert node_operators == 2
-
-
-def test_main_resolve_target_chats():
-    from sentinel.handlers.utils import resolve_target_chats_for_node_operators
-    from sentinel.app.storage import BotStorage
-
-    bot_data = {
-        "user_ids": {1},
-        "group_ids": {2},
-        "channel_ids": {3},
-        "no_ids_to_chats": {
-            "10": {1, 2},
-            "20": {2, 4},
-        },
-    }
-    storage = BotStorage(bot_data)
-    targets = resolve_target_chats_for_node_operators(storage, {"10", "20"})
-    assert targets == {1, 2}
-
-
 def test_texts_manager_address_change_proposed_messages():
-    from web3.constants import ADDRESS_ZERO
     from sentinel.modules.community.texts import node_operator_manager_address_change_proposed
+    from web3.constants import ADDRESS_ZERO
 
     msg_revoked = node_operator_manager_address_change_proposed(ADDRESS_ZERO)
     assert "revoked" in msg_revoked
@@ -265,8 +215,8 @@ async def test_event_log_reader_cancels_active_rpc_when_stopped():
 
 @pytest.mark.asyncio
 async def test_get_block_number_uses_persistent_provider(monkeypatch):
-    from sentinel.rpc import Subscription
     from sentinel.app.health import HealthState
+    from sentinel.rpc import Subscription
 
     class FakeAdapter:
         def event_sources(self):
@@ -340,6 +290,7 @@ async def test_replay_blocks_uses_configured_event_log_reader():
         block_batch_size=1000,
     )
     from unittest.mock import patch
+
     from sentinel.app.health import HealthState
 
     with patch("sentinel.rpc.get_config", return_value=monkeypatch_config):
@@ -351,7 +302,7 @@ async def test_replay_blocks_uses_configured_event_log_reader():
     subscription.cfg = SimpleNamespace(block_batch_size=1000)
     subscription._shutdown_event = asyncio.Event()
     subscription._health = SimpleNamespace(mark_progress=lambda: None)
-    event_consumer = SimpleNamespace(handle_event=AsyncMock())
+    event_consumer = SimpleNamespace(handle_events=AsyncMock())
     block_consumer = SimpleNamespace(handle_block=AsyncMock())
     subscription.add_event_consumer(event_consumer)
     subscription.add_block_consumer(block_consumer)
@@ -383,7 +334,7 @@ async def test_replay_blocks_uses_configured_event_log_reader():
         start_block=1,
         end_block=2,
     )
-    event_consumer.handle_event.assert_awaited_once_with(event)
+    event_consumer.handle_events.assert_awaited_once_with([event])
     block_consumer.handle_block.assert_awaited_once_with(Block(number=2))
 
 

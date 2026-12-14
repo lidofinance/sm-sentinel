@@ -8,32 +8,25 @@ from unittest.mock import AsyncMock, MagicMock
 
 import pytest
 from prometheus_client import CollectorRegistry, generate_latest
-from telegram.ext import ApplicationBuilder, ExtBot, PicklePersistence
-
 from sentinel.alertmanager_auth import AlertmanagerSource
-from sentinel.app.application import SentinelApplication
 from sentinel.app.bootstrap import (
-    _bind_persistence_runtime,
-    _persist_initial_checkpoint,
-    _resolve_backfill_start_block,
     _run,
     _wait_for_subscription_start,
     create_runtime,
 )
+from sentinel.app.database import SentinelDatabase
 from sentinel.app.health import HealthState
 from sentinel.app.runtime import BotRuntime
-from sentinel.app.storage import BotStorage, RuntimeIdentity, create_persistence
 from sentinel.metrics import AppMetrics
-from sentinel.module_types import ModuleType
-from sentinel.services.subscription import ModuleRuntimeSupervisor
+from sentinel.services.subscription import _resolve_backfill_start_block
+from telegram import Update
 
 
 @pytest.mark.parametrize(
     ("configured_block", "persisted_block", "expected"),
     [
         (None, None, 0),
-        (None, 0, 0),
-        (None, "0x0", 0),
+        (None, 0, 1),
         (None, 42, 43),
         (100, None, 100),
         (0, 42, 0),
@@ -41,56 +34,21 @@ from sentinel.services.subscription import ModuleRuntimeSupervisor
 )
 def test_resolve_backfill_start_block(
     configured_block: int | None,
-    persisted_block: object | None,
+    persisted_block: int | None,
     expected: int,
 ):
     assert _resolve_backfill_start_block(configured_block, persisted_block) == expected
 
 
 @pytest.mark.asyncio
-async def test_legacy_runtime_identity_is_persisted_before_periodic_update(tmp_path):
-    persistence = create_persistence(tmp_path)
-    application = (
-        ApplicationBuilder()
-        .application_class(SentinelApplication)
-        .token("123:TEST")
-        .persistence(persistence)
-        .build()
-    )
-    identity = RuntimeIdentity(
-        chain_id=1,
-        module_address="0x1234",
-        module_type=ModuleType.COMMUNITY,
-    )
-    application.bot_data["block"] = 25_600_000
-
-    await _bind_persistence_runtime(application, identity)
-
-    restarted_persistence = create_persistence(tmp_path)
-    restarted_bot_data = await restarted_persistence.get_bot_data()
-    assert restarted_bot_data["runtime_identity"] == identity.to_dict()
-    assert restarted_bot_data["block"] == 25_600_000
-
-
-@pytest.mark.asyncio
-async def test_runtime_identity_mismatch_stops_before_polling_and_cleans_up():
-    persisted_identity = RuntimeIdentity(
-        chain_id=1,
-        module_address="0x1234",
-        module_type=ModuleType.COMMUNITY,
-    )
-    current_identity = RuntimeIdentity(
-        chain_id=560_048,
-        module_address="0x5678",
-        module_type=ModuleType.CURATED,
-    )
+async def test_runtime_identity_mismatch_stops_before_polling_and_cleans_up(database):
+    await database.close()
+    current_identity = replace(database.identity, chain_id=560048)
     updater = SimpleNamespace(start_polling=AsyncMock(), stop=AsyncMock())
     application = SimpleNamespace(
         updater=updater,
-        bot_data={"runtime_identity": persisted_identity.to_dict(), "block": 25_600_000},
-        persistence=SimpleNamespace(flush=AsyncMock()),
+        bot=SimpleNamespace(id=123),
         initialize=AsyncMock(),
-        update_persistence=AsyncMock(),
         start=AsyncMock(),
         stop=AsyncMock(),
         shutdown=AsyncMock(),
@@ -116,14 +74,13 @@ async def test_runtime_identity_mismatch_stops_before_polling_and_cleans_up():
             heartbeat_task=heartbeat_task,
             chain=SimpleNamespace(close=AsyncMock()),
             health_server=health_server,
-            runtime_identity=current_identity,
-            database=SimpleNamespace(open=AsyncMock(), close=AsyncMock()),
+            database=SentinelDatabase(database.path, current_identity),
             alertmanager_server=SimpleNamespace(start=AsyncMock(), stop=AsyncMock()),
         ),
     )
 
     try:
-        with pytest.raises(RuntimeError, match="does not match configured runtime"):
+        with pytest.raises(RuntimeError, match="another runtime"):
             await _run(runtime)
     finally:
         if not heartbeat_task.done():
@@ -132,36 +89,12 @@ async def test_runtime_identity_mismatch_stops_before_polling_and_cleans_up():
 
     updater.start_polling.assert_not_awaited()
     updater.stop.assert_not_awaited()
-    application.stop.assert_awaited_once()
+    application.start.assert_not_awaited()
+    application.stop.assert_not_awaited()
     application.shutdown.assert_awaited_once()
     module_supervisor.close.assert_awaited_once()
     health_server.stop.assert_called_once()
-    assert "does not match configured runtime" in (health.snapshot().fatal_error or "")
-
-
-@pytest.mark.asyncio
-async def test_initial_checkpoint_is_available_before_periodic_update(tmp_path):
-    persistence = create_persistence(tmp_path)
-    application = (
-        ApplicationBuilder()
-        .application_class(SentinelApplication)
-        .token("123:TEST")
-        .persistence(persistence)
-        .build()
-    )
-    supervisor = MagicMock(spec=ModuleRuntimeSupervisor)
-
-    async def establish_initial_checkpoint() -> int:
-        application.bot_data["block"] = 25_600_000
-        return 25_600_000
-
-    supervisor.establish_initial_checkpoint = AsyncMock(side_effect=establish_initial_checkpoint)
-
-    initial_checkpoint = await _persist_initial_checkpoint(application, supervisor)
-
-    restarted_persistence = create_persistence(tmp_path)
-    assert initial_checkpoint == 25_600_000
-    assert (await restarted_persistence.get_bot_data())["block"] == 25_600_000
+    assert "another runtime" in (health.snapshot().fatal_error or "")
 
 
 @pytest.mark.asyncio
@@ -233,7 +166,7 @@ async def test_webhook_is_bound_to_validated_rpc_and_discovered_module(
         assert arguments["module_adapter"] is adapter_factory.return_value
         assert arguments["database"] is runtime.database
         assert runtime.database.path == tmp_path / "sentinel.sqlite3"
-        assert runtime.application.persistence.filepath == tmp_path / "persistence.pkl"
+        assert runtime.application.persistence is None
         assert (arguments["dry_run"] is not None) is dry_run
         assert runtime.notification_handler._dry_run is arguments["dry_run"]
         expected_sources = () if token is None else (AlertmanagerSource("evm", (token,)),)
@@ -242,21 +175,16 @@ async def test_webhook_is_bound_to_validated_rpc_and_discovered_module(
         assert server_factory.call_args.kwargs["service"] is runtime.alertmanager_service
         assert runtime.alertmanager_service is service_factory.return_value
         assert runtime.alertmanager_server is server_factory.return_value
-        # A scrape can reach the health server before PTB restores its bot_data.
+        # Metrics are available even before the Telegram bot and SQLite are initialized.
         await asyncio.to_thread(generate_latest, registry)
-        assert arguments["resolve_chats"]("477") == set()
-        monkeypatch.setattr(ExtBot, "initialize", AsyncMock())
-        monkeypatch.setattr(
-            PicklePersistence,
-            "get_bot_data",
-            AsyncMock(
-                return_value={"user_ids": {100}, "no_ids_to_chats": {"477": {100}, "7": {200}}}
-            ),
-        )
-        await runtime.application.initialize()
-        assert arguments["resolve_chats"]("477") == {100}
-        assert arguments["resolve_chats"]("7") == set()
+        await runtime.database.open(123)
+        await runtime.subscriptions.follow(100, "private", ["477"])
+        assert await runtime.subscriptions.targets(["477"]) == {100}
+        assert runtime.application.bot_data == {}
+        assert runtime.application.chat_data == {}
+        assert not (tmp_path / "persistence.pkl").exists()
     finally:
+        await runtime.database.close()
         runtime.heartbeat_task.cancel()
         await asyncio.gather(runtime.heartbeat_task, return_exceptions=True)
 
@@ -321,10 +249,8 @@ async def test_runtime_supervises_delivery_worker(monkeypatch, worker_fails, ena
             ),
             stop=AsyncMock(),
         ),
-        bot_data={"block": 42},
-        persistence=SimpleNamespace(flush=AsyncMock()),
+        bot=SimpleNamespace(id=123),
         initialize=AsyncMock(),
-        update_persistence=AsyncMock(),
         start=AsyncMock(),
         stop=AsyncMock(),
         shutdown=AsyncMock(),
@@ -334,9 +260,7 @@ async def test_runtime_supervises_delivery_worker(monkeypatch, worker_fails, ena
         cfg=SimpleNamespace(
             admin_ids=set(), block_from=0, alertmanager_webhook_sources=("evm",) if enabled else ()
         ),
-        ensure_state_containers=lambda: BotStorage(application.bot_data),
         setup_signal_handlers=MagicMock(),
-        establish_initial_checkpoint=AsyncMock(return_value=42),
         subscribe=AsyncMock(side_effect=subscription),
         request_shutdown=MagicMock(),
         close=AsyncMock(),
@@ -354,11 +278,10 @@ async def test_runtime_supervises_delivery_worker(monkeypatch, worker_fails, ena
             heartbeat_task=heartbeat_task,
             chain=SimpleNamespace(close=AsyncMock()),
             health_server=SimpleNamespace(stop=MagicMock()),
-            runtime_identity=RuntimeIdentity(1, "0x1234", ModuleType.COMMUNITY),
+            chain_state=SimpleNamespace(load=recovery, processed_block=42, pending_windows=2),
             database=SimpleNamespace(open=AsyncMock(), close=AsyncMock()),
             alertmanager_server=server,
             alertmanager_service=service,
-            chat_migrations=SimpleNamespace(recover=recovery),
         ),
     )
     monkeypatch.setattr(bootstrap, "_wait_for_subscription_start", AsyncMock())
@@ -371,6 +294,12 @@ async def test_runtime_supervises_delivery_worker(monkeypatch, worker_fails, ena
     ):
         await _run(runtime)
     recovery.assert_awaited_once()
+    runtime.database.open.assert_awaited_once_with(123)
+    assert (
+        Update.MY_CHAT_MEMBER
+        in application.updater.start_polling.await_args.kwargs["allowed_updates"]
+    )
+    assert registry.get_sample_value("sentinel_aggregation_pending_windows") == 2
     assert service.run.await_count == int(enabled)
     assert service.refresh_queue_metrics.await_count == int(enabled)
     assert worker_stopped.is_set() is enabled

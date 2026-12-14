@@ -1,10 +1,10 @@
 import asyncio
+import os
 from collections.abc import Callable
 from contextlib import suppress
-import os
-import pytest
 
-from sentinel.config import get_config, clear_config
+import pytest
+from sentinel.config import clear_config, get_config
 from sentinel.models import Block
 from sentinel.notifications import (
     BroadcastDelivery,
@@ -17,7 +17,6 @@ from .helpers import (
     build_subscription,
     replay_transaction_on_anvil,
 )
-
 
 COMMUNITY_HOODI_MODULE = "0x79CEf36D84743222f37765204Bec41E92a93E59d"
 
@@ -85,22 +84,16 @@ async def _exercise_event(
                     tx_hash=tx_hash,
                 )
                 if flush_aggregation:
-                    assert await _wait_for(
-                        lambda: any(
-                            window.event_names <= {event.event for event in window.events}
-                            for window in harness.runtime.storage().aggregation_windows.pending()
-                        )
-                    )
-                    await harness.runtime.handle_block(Block(number=event_block))
+                    await harness.wait_for_window(event_block)
+                    await harness.runtime.processor.handle_block(Block(number=event_block))
                 if deposit_digest:
-                    assert await _wait_for(
-                        lambda: (
-                            harness.runtime.digests[
-                                DigestGroups.DEPOSITED_SIGNING_KEYS
-                            ].pending_count
-                            > 0
-                        )
-                    )
+                    async with asyncio.timeout(5):
+                        while not (
+                            await harness.state.digest(
+                                DigestGroups.DEPOSITED_SIGNING_KEYS, event_block
+                            )
+                        )[0]:
+                            await asyncio.sleep(0.1)
                     await harness.flush_digest(event_block)
                 assert await _wait_for(
                     lambda: _has_expected_message(

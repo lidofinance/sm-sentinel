@@ -1,14 +1,15 @@
 import logging
-from collections.abc import Callable, Iterator
+from collections.abc import AsyncIterator, Awaitable, Callable, Iterable
 from dataclasses import dataclass
 from typing import TYPE_CHECKING
 
 from telegram import LinkPreviewOptions
 from telegram.constants import ParseMode
+from telegram.error import ChatMigrated
 from telegram.ext import Application, TypeHandler
 
+from sentinel.app.chats import Subscriptions, normalise_node_operator_id
 from sentinel.app.dry_run import DryRunDelivery, event_details, routing_report
-from sentinel.app.storage import BotStorage
 from sentinel.models import EventNotification
 from sentinel.notifications import (
     BroadcastDelivery,
@@ -39,30 +40,64 @@ class MessageRoute:
     operators: frozenset[str] | None
 
 
-def resolve_routes(delivery: NotificationDelivery, storage: BotStorage) -> Iterator[MessageRoute]:
-    """Resolve the same audience and rendered texts for delivery and diagnostics."""
-    actual = storage.actual_chat_ids()
-    subscriptions = storage.node_operator_chats
+async def resolve_routes(
+    delivery: NotificationDelivery, subscriptions: Subscriptions
+) -> AsyncIterator[MessageRoute]:
+    """Read one routing snapshot. Release the session before rendering or sending."""
     if isinstance(delivery, BroadcastDelivery):
-        operators = delivery.operator_ids
-        chats = actual if operators is None else subscriptions.resolve_targets(operators, actual)
-        yield MessageRoute(chats, delivery.message, operators)
-    elif isinstance(delivery, OperatorMessagesDelivery):
+        chats = (
+            await subscriptions.active_chats()
+            if delivery.operator_ids is None
+            else await subscriptions.targets(delivery.operator_ids)
+        )
+        yield MessageRoute(chats, delivery.message, delivery.operator_ids)
+        return
+
+    operators = (
+        delivery.messages.keys()
+        if isinstance(delivery, OperatorMessagesDelivery)
+        else delivery.operator_ids
+    )
+    matches = await subscriptions.by_operator(operators)
+    if isinstance(delivery, OperatorMessagesDelivery):
         for operator, message in delivery.messages.items():
             yield MessageRoute(
-                subscriptions.chats_for(operator) & actual, message, frozenset({operator})
+                matches.get(normalise_node_operator_id(operator), set()),
+                message,
+                frozenset({operator}),
             )
-    elif isinstance(delivery, PerChatDelivery):
+    else:
         by_chat: dict[int, set[str]] = {}
         for operator in delivery.operator_ids:
-            for chat in subscriptions.chats_for(operator) & actual:
+            for chat in matches.get(normalise_node_operator_id(operator), ()):
                 by_chat.setdefault(chat, set()).add(operator)
         for chat, ids in by_chat.items():
-            operators = frozenset(ids)
-            for message in delivery.render(operators):
-                yield MessageRoute({chat}, message, operators)
-    else:
-        raise RuntimeError(f"Unsupported notification delivery: {delivery!r}")
+            matched = frozenset(ids)
+            for message in delivery.render(matched):
+                yield MessageRoute({chat}, message, matched)
+
+
+async def send_to_chats(
+    subscriptions: Subscriptions, chats: Iterable[int], send: Callable[[int], Awaitable[None]]
+) -> tuple[int, int]:
+    """Retry a group upgrade once, without doubling an existing destination."""
+    targets = set(chats)
+    sent = failed = 0
+    for chat_id in sorted(targets):
+        try:
+            try:
+                await send(chat_id)
+            except ChatMigrated as exc:
+                target = await subscriptions.migrate_chat(chat_id, exc.new_chat_id)
+                if target in targets:
+                    continue
+                targets.add(target)
+                await send(target)
+            sent += 1
+        except Exception:
+            logger.exception("Error sending message to chat %s", chat_id)
+            failed += 1
+    return sent, failed
 
 
 class TelegramNotificationHandler:
@@ -87,7 +122,7 @@ class TelegramNotificationHandler:
 
             sent_messages = 0
             results: list[tuple[MessageRoute, int]] = []
-            for route in resolve_routes(plan.delivery, context.bot_storage):
+            async for route in resolve_routes(plan.delivery, context.runtime.subscriptions):
                 sent = await self._send_to_chats(route.chats, route.message, context)
                 sent_messages += sent
                 if self._dry_run is not None:
@@ -158,19 +193,16 @@ class TelegramNotificationHandler:
 
     @staticmethod
     async def _send_to_chats(chats: set[int], message: str, context: "BotContext") -> int:
-        sent_messages = 0
-        for chat_id in chats:
-            try:
-                await context.bot.send_message(
-                    chat_id=chat_id,
-                    text=message,
-                    parse_mode=ParseMode.MARKDOWN_V2,
-                    link_preview_options=LinkPreviewOptions(is_disabled=True),
-                )
-                sent_messages += 1
-            except Exception as exc:  # pragma: no cover - depends on Telegram runtime
-                logger.error("Error sending message to chat %s: %s", chat_id, exc)
-        return sent_messages
+        async def send(chat_id: int) -> None:
+            await context.bot.send_message(
+                chat_id=chat_id,
+                text=message,
+                parse_mode=ParseMode.MARKDOWN_V2,
+                link_preview_options=LinkPreviewOptions(is_disabled=True),
+            )
+
+        sent, _ = await send_to_chats(context.runtime.subscriptions, chats, send)
+        return sent
 
     def register_handlers(self) -> None:
         """Attach type handlers for event updates to the application."""

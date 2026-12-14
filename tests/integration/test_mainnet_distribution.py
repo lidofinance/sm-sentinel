@@ -1,10 +1,9 @@
 import asyncio
+import os
 from collections.abc import Callable
 from contextlib import suppress
-import os
 
 import pytest
-
 from sentinel.config import clear_config, get_config
 from sentinel.models import Block
 
@@ -71,13 +70,8 @@ async def test_zero_distribution_report_does_not_emit_rewards_notification(
                 tx_hash=ZERO_DISTRIBUTION_TX,
             )
             assert receipt["status"] == 1
-            await _wait_for(
-                lambda: any(
-                    window.event_names <= {event.event for event in window.events}
-                    for window in harness.runtime.storage().aggregation_windows.pending()
-                )
-            )
-            await harness.runtime.handle_block(Block(number=ZERO_DISTRIBUTION_BLOCK))
+            await harness.wait_for_window(ZERO_DISTRIBUTION_BLOCK)
+            await harness.runtime.processor.handle_block(Block(number=ZERO_DISTRIBUTION_BLOCK))
             await _wait_for(lambda: len(harness.processed_events) == 2)
         else:
             await harness.replay_blocks(ZERO_DISTRIBUTION_BLOCK, ZERO_DISTRIBUTION_BLOCK)

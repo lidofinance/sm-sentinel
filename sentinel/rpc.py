@@ -1,5 +1,6 @@
 import asyncio
 import logging
+from collections.abc import Sequence
 from typing import Any, Protocol, cast
 
 from web3 import AsyncWeb3
@@ -13,8 +14,8 @@ from web3.utils.subscriptions import (
 from sentinel.app.health import HealthState
 from sentinel.config import Config, get_config
 from sentinel.models import (
-    Event,
     Block,
+    Event,
 )
 from sentinel.modules.base import BaseModuleAdapter
 from sentinel.rpc_provider import (
@@ -22,13 +23,14 @@ from sentinel.rpc_provider import (
     RpcSubscriptionReconnectRequired,
 )
 from sentinel.utils import normalize_block_number
-from sentinel.web3_events import build_event_bindings, decode_event, log_filter_for_source
 from sentinel.web3_event_log_reader import Web3EventLogReader
+from sentinel.web3_events import build_event_bindings, decode_event, log_filter_for_source
 
 logger = logging.getLogger(__name__)
 logging.getLogger("web3.providers.persistent.subscription_manager").setLevel(logging.WARNING)
 
 SUBSCRIPTION_STOP_TIMEOUT_SECONDS = 5.0
+REPLAY_EVENT_BATCH = 500
 
 
 def _subscription_item_sort_key(item: Event | Block) -> tuple[int, int, int, int]:
@@ -38,7 +40,7 @@ def _subscription_item_sort_key(item: Event | Block) -> tuple[int, int, int, int
 
 
 class RawEventConsumer(Protocol):
-    async def handle_event(self, event: Event) -> None: ...
+    async def handle_events(self, events: Sequence[Event]) -> None: ...
 
 
 class BlockConsumer(Protocol):
@@ -53,7 +55,6 @@ class Subscription:
         health: HealthState,
         module_adapter: BaseModuleAdapter,
         backfill_w3: AsyncWeb3 | None = None,
-        ignore_subscription_events_until_block: int | None = None,
     ):
         super().__init__()
         self._shutdown_event = asyncio.Event()
@@ -76,7 +77,7 @@ class Subscription:
         )
         self._event_consumers: list[RawEventConsumer] = []
         self._block_consumers: list[BlockConsumer] = []
-        self._ignore_subscription_events_until_block = ignore_subscription_events_until_block
+        self._ignore_subscription_events_until_block: int | None = None
         self._buffered_subscription_items: list[Event | Block] | None = None
         self._health = health
 
@@ -187,6 +188,10 @@ class Subscription:
             self._health.mark_subscription_inactive()
             raise RpcSubscriptionReconnectRequired.listener_stopped()
 
+    def buffer_live(self) -> None:
+        """Hold live heads and logs while the supervisor determines the replay range."""
+        self._buffered_subscription_items = []
+
     async def replay_blocks(
         self,
         start_block: int,
@@ -200,23 +205,23 @@ class Subscription:
                 threshold or 0,
                 suppress_live_events_until,
             )
-        previous_buffer = self._buffered_subscription_items
-        self._buffered_subscription_items = []
-        completed = False
+        buffering = self._buffered_subscription_items is not None
+        if not buffering:
+            self.buffer_live()
         try:
             await self._replay_blocks(start_block, end_block=end_block)
-            completed = True
-        finally:
-            if completed and not self._shutdown_event.is_set():
-                await self._flush_buffered_subscription_items(previous_buffer)
-            else:
-                self._buffered_subscription_items = previous_buffer
+            await self.resume_live()
+        except BaseException:
+            # A supervised listener stays paused until it is replaced.
+            self._buffered_subscription_items = [] if buffering else None
+            raise
 
     async def _replay_blocks(self, start_block: int, end_block: int | None = None):
         w3 = await self._event_log_reader.connected_w3()
         if w3 is None:
             return
-        end_block = end_block or await w3.eth.get_block_number()
+        if end_block is None:
+            end_block = await w3.eth.get_block_number()
         if start_block > end_block:
             logger.info("No blocks to process")
             logger.info("Backfill complete at block %s", end_block)
@@ -240,8 +245,8 @@ class Subscription:
             if events is None:
                 break
 
-            for event in events:
-                await self._emit_event(event)
+            for offset in range(0, len(events), REPLAY_EVENT_BATCH):
+                await self._emit_events(events[offset : offset + REPLAY_EVENT_BATCH])
                 if self._shutdown_event.is_set():
                     break
                 await asyncio.sleep(0)
@@ -315,13 +320,13 @@ class Subscription:
         )
         return subscriptions
 
-    async def _emit_event(self, event: Event):
+    async def _emit_events(self, events: Sequence[Event]):
         if self._shutdown_event.is_set():
             return
         for consumer in self._event_consumers:
             if self._shutdown_event.is_set():
                 return
-            await consumer.handle_event(event)
+            await consumer.handle_events(events)
 
     async def _emit_block(self, block: Block):
         if self._shutdown_event.is_set():
@@ -342,7 +347,7 @@ class Subscription:
         if self._buffered_subscription_items is not None:
             self._buffered_subscription_items.append(event)
             return
-        await self._emit_event(event)
+        await self._emit_events([event])
 
     async def _emit_subscription_block(self, block: Block) -> None:
         """Mark the block before a new head as complete after its logs were delivered."""
@@ -357,23 +362,20 @@ class Subscription:
             return
         await self._emit_block(block)
 
-    async def _flush_buffered_subscription_items(
-        self,
-        previous_buffer: list[Event | Block] | None,
-    ) -> None:
-        while True:
-            buffered_items = self._buffered_subscription_items
-            if not buffered_items or self._shutdown_event.is_set():
-                self._buffered_subscription_items = previous_buffer
-                return
-
+    async def resume_live(self) -> None:
+        """Drain in order, filtering duplicates received before the head was known."""
+        threshold = self._ignore_subscription_events_until_block
+        while buffered_items := self._buffered_subscription_items:
             items = sorted(buffered_items, key=_subscription_item_sort_key)
             buffered_items.clear()
             for item in items:
                 if self._shutdown_event.is_set():
-                    self._buffered_subscription_items = previous_buffer
                     return
+                block = item.block if isinstance(item, Event) else item.number
+                if threshold is not None and block <= threshold:
+                    continue
                 if isinstance(item, Event):
-                    await self._emit_event(item)
+                    await self._emit_events([item])
                 else:
                     await self._emit_block(item)
+        self._buffered_subscription_items = None

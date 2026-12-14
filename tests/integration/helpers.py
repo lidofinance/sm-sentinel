@@ -3,19 +3,21 @@
 import asyncio
 from contextlib import suppress
 from dataclasses import dataclass, replace
+from pathlib import Path
+from tempfile import TemporaryDirectory
 from typing import Any
 
 from hexbytes import HexBytes
+from sentinel.app.chain_state import ChainState
+from sentinel.app.database import RuntimeIdentity, SentinelDatabase
+from sentinel.app.health import HealthState
+from sentinel.models import EventNotification
+from sentinel.module_types import ModuleType
+from sentinel.services.digest import DigestGroups
+from sentinel.services.subscription import ModuleRuntimeSupervisor, build_module_runtime
 from web3 import AsyncHTTPProvider, AsyncWeb3, WebSocketProvider
 from web3.exceptions import TransactionNotFound
 from web3.types import RPCEndpoint, TxParams, TxReceipt
-
-from sentinel.app.storage import BotStorage
-from sentinel.models import EventNotification
-from sentinel.app.health import HealthState
-from sentinel.module_types import ModuleType
-from sentinel.services.subscription import ModuleRuntimeSupervisor, build_module_runtime
-from sentinel.services.digest import DigestGroups
 
 
 @dataclass
@@ -114,9 +116,9 @@ async def stop_anvil(instance: AnvilInstance) -> None:
 
 
 async def build_subscription(ws_url: str, http_url: str) -> "EventReplayHarness":
-    from sentinel.config import get_config
     from sentinel.app.module_adapter import build_module_adapter_from_addresses
     from sentinel.chain import SharedChainConnection
+    from sentinel.config import get_config
 
     persistent_w3 = AsyncWeb3(WebSocketProvider(ws_url, max_connection_retries=-1))
     backfill_w3 = AsyncWeb3(AsyncHTTPProvider(http_url))
@@ -135,13 +137,15 @@ async def build_subscription(ws_url: str, http_url: str) -> "EventReplayHarness"
     module_adapter = build_module_adapter_from_addresses(
         addresses, w3, cfg.module_ui_url, SharedChainConnection(w3)
     )
-    return EventReplayHarness(persistent_w3, w3, backfill_w3, module_adapter)
+    harness = EventReplayHarness(persistent_w3, w3, backfill_w3, module_adapter)
+    await harness.state.database.open(123)
+    return harness
 
 
 async def build_module_supervisor(ws_url: str, http_url: str) -> "ModuleSupervisorHarness":
-    from sentinel.config import get_config
     from sentinel.app.module_adapter import build_module_adapter_from_addresses
     from sentinel.chain import SharedChainConnection
+    from sentinel.config import get_config
 
     persistent_w3 = AsyncWeb3(WebSocketProvider(ws_url, max_connection_retries=-1))
     backfill_w3 = AsyncWeb3(AsyncHTTPProvider(http_url))
@@ -150,7 +154,9 @@ async def build_module_supervisor(ws_url: str, http_url: str) -> "ModuleSupervis
     addresses = await discover_contract_addresses_from_url(http_url, cfg.module_address)
     chain = SharedChainConnection(w3)
     module_adapter = build_module_adapter_from_addresses(addresses, w3, cfg.module_ui_url, chain)
-    return ModuleSupervisorHarness(persistent_w3, w3, backfill_w3, cfg, chain, module_adapter)
+    harness = ModuleSupervisorHarness(persistent_w3, w3, backfill_w3, cfg, chain, module_adapter)
+    await harness.state.database.open(123)
+    return harness
 
 
 class EventReplayHarness:
@@ -163,13 +169,21 @@ class EventReplayHarness:
         backfill_w3: AsyncWeb3,
         module_adapter,
     ) -> None:
-        self._storage = _InMemoryProcessingStateProvider()
+        self._directory = TemporaryDirectory()
+        self.state = ChainState(
+            SentinelDatabase(
+                Path(self._directory.name) / "sentinel.sqlite3",
+                RuntimeIdentity(
+                    1, module_adapter.addresses.module, module_adapter.addresses.module_type
+                ),
+            )
+        )
         self._notification_sink = _RecordingNotificationSink()
         self.runtime = build_module_runtime(
             persistent_w3,
             health=HealthState(),
             module_adapter=module_adapter,
-            storage=self._storage,
+            state=self.state,
             emit_notification=self._notification_sink.emit,
             backfill_w3=backfill_w3,
         )
@@ -184,9 +198,20 @@ class EventReplayHarness:
     async def subscribe(self) -> None:
         await self.raw_subscription.subscribe()
 
+    async def wait_for_window(self, block: int) -> None:
+        expected = {
+            a.group.name: a.event_names for a in self.runtime.module_adapter.event_aggregators()
+        }
+        async with asyncio.timeout(10):
+            while True:
+                windows = await self.state.ready_windows(block)
+                if any(expected[w.group] <= {e.event for e in w.events} for w, _ in windows):
+                    return
+                await asyncio.sleep(0.1)
+
     async def flush_digest(self, through_block: int) -> int:
-        return await self.runtime.digests[DigestGroups.DEPOSITED_SIGNING_KEYS].flush_through(
-            through_block
+        return await self.runtime.processor.flush_digest(
+            DigestGroups.DEPOSITED_SIGNING_KEYS, through_block
         )
 
     async def wait_until_subscribed(self, *, timeout: float = 10.0) -> None:
@@ -196,6 +221,8 @@ class EventReplayHarness:
         await self.raw_subscription.stop()
 
     async def disconnect(self) -> None:
+        await self.state.database.close()
+        self._directory.cleanup()
         event_messages_w3 = getattr(getattr(self.runtime.event_messages, "chain", None), "w3", None)
         providers = [
             self.raw_subscription._w3.provider,
@@ -207,18 +234,6 @@ class EventReplayHarness:
                 continue
             with suppress(Exception):
                 await provider.disconnect()
-
-
-class _InMemoryProcessingStateProvider:
-    def __init__(self) -> None:
-        self._bot_data: dict = {}
-
-    @property
-    def state(self) -> BotStorage:
-        return BotStorage(self._bot_data)
-
-    def __call__(self) -> BotStorage:
-        return self.state
 
 
 class _RecordingNotificationSink:
@@ -260,17 +275,24 @@ class ModuleSupervisorHarness:
         chain,
         module_adapter,
     ) -> None:
-        self._storage = _InMemoryProcessingStateProvider()
+        self._directory = TemporaryDirectory()
+        self.state = ChainState(
+            SentinelDatabase(
+                Path(self._directory.name) / "sentinel.sqlite3",
+                RuntimeIdentity(
+                    1, module_adapter.addresses.module, module_adapter.addresses.module_type
+                ),
+            )
+        )
         self._notification_sink = _RecordingNotificationSink()
         self._backfill_w3 = backfill_w3
         self._chain = chain
         self.supervisor = ModuleRuntimeSupervisor(
             lambda: persistent_w3,
             config=cfg,
-            chain=chain,
             health=HealthState(),
             module_adapter=module_adapter,
-            storage=self._storage,
+            state=self.state,
             emit_notification=self._notification_sink.emit,
             backfill_w3=backfill_w3,
         )
@@ -288,6 +310,8 @@ class ModuleSupervisorHarness:
         await self.supervisor.raw_subscription.stop()
 
     async def disconnect(self) -> None:
+        await self.state.database.close()
+        self._directory.cleanup()
         event_messages_w3 = getattr(
             getattr(self.supervisor.event_messages, "chain", None), "w3", None
         )

@@ -1,23 +1,23 @@
 import asyncio
 import logging
-from contextlib import suppress
-from dataclasses import dataclass
 import signal
 from collections.abc import Awaitable, Callable
+from contextlib import suppress
+from dataclasses import dataclass
+from datetime import datetime
 from typing import TYPE_CHECKING
 
 from web3 import AsyncWeb3
 
 from sentinel.app.health import HealthState
-from sentinel.chain import SharedChainConnection
 from sentinel.config import Config
-from sentinel.models import Block, Event, EventNotification
 from sentinel.metrics.registry import DEFAULT_METRICS
+from sentinel.models import EventNotification
 from sentinel.modules.side_effects import ModuleEventSideEffects
 from sentinel.rpc import Subscription
 from sentinel.rpc_provider import RpcAvailabilityError
-from sentinel.services.aggregation import AggregationCoordinator
-from sentinel.services.digest import Digest, build_digests
+from sentinel.services.aggregation import EventProcessor
+from sentinel.services.digest import digest_by_event
 
 logger = logging.getLogger(__name__)
 logging.getLogger("web3.providers.WebSocketProvider").setLevel(logging.WARNING)
@@ -26,48 +26,26 @@ RPC_RECOVERY_RETRY_SECONDS = 1.0
 if TYPE_CHECKING:
     from asyncio import AbstractEventLoop
 
-    from sentinel.app.storage import BotStorage
+    from sentinel.app.chain_state import ChainState
     from sentinel.modules.base import BaseModuleAdapter
     from sentinel.modules.event_engine import EventMessageEngineBase
+
+
+def _resolve_backfill_start_block(
+    configured_block: int | None,
+    persisted_block: int | None,
+) -> int:
+    if configured_block is not None:
+        return configured_block
+    return 0 if persisted_block is None else persisted_block + 1
 
 
 @dataclass(frozen=True, slots=True)
 class ModuleRuntime:
     module_adapter: "BaseModuleAdapter"
     raw_subscription: Subscription
-    storage: Callable[[], "BotStorage"]
     event_messages: "EventMessageEngineBase"
-    event_side_effects: ModuleEventSideEffects
-    aggregation: AggregationCoordinator
-    digests: dict[str, Digest]
-
-    async def handle_event(self, event: Event) -> None:
-        await self.event_side_effects.process_event(event)
-        for digest in self.digests.values():
-            if await digest.handle_event(event):
-                break
-        else:
-            await self.aggregation.handle_event(event)
-        logger.info(
-            "Event processed",
-            extra={
-                "event_name": event.event,
-                "block": event.block,
-                "transaction_index": event.transaction_index,
-                "log_index": event.log_index,
-            },
-        )
-
-    async def handle_block(self, block: Block) -> None:
-        await self.aggregation.handle_block(block.number)
-        self._advance_block(block.number)
-
-    async def resume_pending_aggregations(self) -> None:
-        await self.aggregation.resume_pending()
-
-    def _advance_block(self, block_number: int) -> None:
-        state = self.storage()
-        state.block.update(max(state.block.value, block_number))
+    processor: EventProcessor
 
 
 def build_module_runtime(
@@ -75,43 +53,28 @@ def build_module_runtime(
     *,
     health: HealthState,
     module_adapter: "BaseModuleAdapter",
-    storage: Callable[[], "BotStorage"],
+    state: "ChainState",
     emit_notification: Callable[[EventNotification], Awaitable[None]],
     backfill_w3=None,
-    catchup_until_block: int | None = None,
 ) -> ModuleRuntime:
     raw_subscription = Subscription(
         w3,
         health=health,
         backfill_w3=backfill_w3,
         module_adapter=module_adapter,
-        ignore_subscription_events_until_block=catchup_until_block,
     )
 
     event_messages = module_adapter.build_event_messages()
-    event_side_effects = ModuleEventSideEffects(module_adapter)
-    aggregation = AggregationCoordinator(
-        storage=storage,
+    processor = EventProcessor(
+        state=state,
+        process_event=ModuleEventSideEffects(module_adapter).process_event,
         emit_notification=emit_notification,
         aggregators=module_adapter.event_aggregators(),
+        digests=digest_by_event(event_messages.event_handlers),
     )
-    digests = build_digests(
-        event_messages.event_handlers,
-        lambda: storage().digests,
-        emit_notification,
-    )
-    module_runtime = ModuleRuntime(
-        module_adapter=module_adapter,
-        raw_subscription=raw_subscription,
-        storage=storage,
-        event_messages=event_messages,
-        event_side_effects=event_side_effects,
-        aggregation=aggregation,
-        digests=digests,
-    )
-    raw_subscription.add_event_consumer(module_runtime)
-    raw_subscription.add_block_consumer(module_runtime)
-    return module_runtime
+    raw_subscription.add_event_consumer(processor)
+    raw_subscription.add_block_consumer(processor)
+    return ModuleRuntime(module_adapter, raw_subscription, event_messages, processor)
 
 
 class ModuleRuntimeSupervisor:
@@ -122,27 +85,21 @@ class ModuleRuntimeSupervisor:
         subscription_w3_factory: Callable[[], AsyncWeb3],
         *,
         config: Config,
-        chain: SharedChainConnection,
         health: HealthState,
         module_adapter: "BaseModuleAdapter",
-        storage: Callable[[], "BotStorage"],
+        state: "ChainState",
         emit_notification: Callable[[EventNotification], Awaitable[None]],
         backfill_w3=None,
     ) -> None:
         self._subscription_w3_factory = subscription_w3_factory
         self._backfill_w3 = backfill_w3
-        self._config = config
-        self._chain = chain
+        self.cfg = config
         self._health = health
-        self._storage = storage
+        self._state = state
         self._emit_notification = emit_notification
-        self._shutdown_requested = False
-        self._module_runtime_restarted = asyncio.Event()
-        self._catchup_until_block: int | None = None
-        self._pending_replay_start_block: int | None = None
-        self._signal_loop: "AbstractEventLoop | None" = None
-
-        self._install_module_runtime(self._new_module_runtime(module_adapter))
+        self._shutdown = asyncio.Event()
+        self._ready = asyncio.Event()
+        self.module_runtime = self._new_module_runtime(module_adapter)
 
     def _new_module_runtime(self, module_adapter: "BaseModuleAdapter") -> ModuleRuntime:
         return build_module_runtime(
@@ -150,13 +107,9 @@ class ModuleRuntimeSupervisor:
             health=self._health,
             backfill_w3=self._backfill_w3,
             module_adapter=module_adapter,
-            storage=self._storage,
+            state=self._state,
             emit_notification=self._emit_notification,
-            catchup_until_block=self._catchup_until_block,
         )
-
-    def _install_module_runtime(self, module_runtime: ModuleRuntime) -> None:
-        self.module_runtime = module_runtime
 
     @property
     def raw_subscription(self) -> Subscription:
@@ -166,22 +119,14 @@ class ModuleRuntimeSupervisor:
     def event_messages(self) -> "EventMessageEngineBase":
         return self.module_runtime.event_messages
 
-    @property
-    def cfg(self):
-        return self._config
-
-    async def flush_digest(self, name: str, through_block: int) -> int:
-        return await self.module_runtime.digests[name].flush_through(through_block)
+    async def flush_digest(self, name: str, through_block: int, scheduled_for: datetime) -> int:
+        return await self.module_runtime.processor.flush_digest(name, through_block, scheduled_for)
 
     @property
     def digest_names(self) -> frozenset[str]:
-        return frozenset(self.module_runtime.digests)
-
-    def ensure_state_containers(self) -> "BotStorage":
-        return self._storage()
+        return frozenset(self.module_runtime.processor.digests.values())
 
     def setup_signal_handlers(self, loop: "AbstractEventLoop") -> None:
-        self._signal_loop = loop
         loop.add_signal_handler(signal.SIGINT, self._signal_handler, loop)
         loop.add_signal_handler(signal.SIGTERM, self._signal_handler, loop)
 
@@ -190,166 +135,85 @@ class ModuleRuntimeSupervisor:
         self.request_shutdown()
         loop.create_task(self.raw_subscription.stop())
 
-    async def subscribe(self):
-        while not self._shutdown_requested:
-            if await self._subscribe_until_restarted_or_stopped():
-                continue
-            return
-
-    async def _subscribe_until_restarted_or_stopped(self) -> bool:
-        raw_subscription = self.raw_subscription
-        await self.module_runtime.resume_pending_aggregations()
-        raw_subscription_task = asyncio.create_task(raw_subscription.subscribe())
-        restart_task = asyncio.create_task(self._module_runtime_restarted.wait())
-        subscribed_task: asyncio.Task[None] | None = None
-        try:
-            if self._pending_replay_start_block is not None:
-                subscribed_task = asyncio.create_task(
-                    raw_subscription.wait_until_subscribed(timeout=None)
-                )
-                done, _ = await asyncio.wait(
-                    {raw_subscription_task, restart_task, subscribed_task},
-                    return_when=asyncio.FIRST_COMPLETED,
-                )
-                if raw_subscription_task in done:
-                    return await self._handle_subscription_result(raw_subscription_task)
-                if restart_task in done:
-                    return False
-                await subscribed_task
-                try:
-                    await self._replay_pending_blocks_after_restart()
-                except RpcAvailabilityError as exc:
-                    if self._shutdown_requested:
-                        return False
-                    await self._restart_after_rpc_disconnect(exc)
-                    return True
-
-            done, _ = await asyncio.wait(
-                {raw_subscription_task, restart_task},
-                return_when=asyncio.FIRST_COMPLETED,
-            )
-            if raw_subscription_task in done:
-                return await self._handle_subscription_result(raw_subscription_task)
-            return False
-        finally:
-            for task in (subscribed_task, raw_subscription_task, restart_task):
-                if task is None or task.done():
-                    continue
-                task.cancel()
-                with suppress(asyncio.CancelledError):
-                    await task
-            if self._shutdown_requested:
-                # A listener can stay blocked after its provider has been closed.
-                await raw_subscription.stop()
-
-    async def _handle_subscription_result(
-        self,
-        raw_subscription_task: asyncio.Task[None],
-    ) -> bool:
-        try:
-            await raw_subscription_task
-        except RpcAvailabilityError as exc:
-            if self._shutdown_requested:
-                return False
-            await self._restart_after_rpc_disconnect(exc)
-            return True
-        if self._shutdown_requested:
-            return False
-        await self._restart_after_rpc_disconnect(
-            RuntimeError("Subscription stopped unexpectedly"),
-            reason="listener_stopped",
-        )
-        return True
-
-    async def _restart_after_rpc_disconnect(
-        self, exc: BaseException, *, reason: str = "rpc_disconnect"
-    ) -> None:
-        previous_runtime = self.module_runtime
-        replay_start_block = max(self._storage().block.value + 1, 1)
-        logger.warning(
-            "RPC connection lost; rebuilding subscription runtime and replaying from block %s: %s",
-            replay_start_block,
-            exc.__class__.__name__,
-        )
+    async def subscribe(self) -> None:
+        """One listener and one replay per connection, including the initial startup."""
+        start = _resolve_backfill_start_block(self.cfg.block_from, self._state.processed_block)
         self._health.mark_catchup_started()
-        previous_runtime.raw_subscription.request_shutdown()
-        await previous_runtime.raw_subscription.abort()
-        self._pending_replay_start_block = replay_start_block
-        self._install_module_runtime(self._new_module_runtime(previous_runtime.module_adapter))
-        DEFAULT_METRICS.chain.subscription_recovered(reason)
+        while not self._shutdown.is_set():
+            previous = self._state.processed_block
+            await self.module_runtime.processor.resume_pending()
+            try:
+                await self._listen(start)
+                reason = "listener_stopped"
+            except RpcAvailabilityError:
+                reason = "rpc_disconnect"
+            if self._shutdown.is_set():
+                return
 
-    async def _replay_pending_blocks_after_restart(self) -> None:
-        replay_start_block = self._pending_replay_start_block
-        if replay_start_block is None:
-            return
+            synced = self._ready.is_set()
+            self._ready.clear()
+            self._health.mark_catchup_started()
+            await self.raw_subscription.abort()
+            # A cancelled SQLite operation may already have committed. Resume from disk.
+            await self._state.load()
+            if synced or self._state.processed_block != previous:
+                start = _resolve_backfill_start_block(None, self._state.processed_block)
+            logger.warning("RPC connection lost. Resuming subscription from block %s", start)
+            DEFAULT_METRICS.chain.subscription_recovered(reason)
+            await asyncio.sleep(RPC_RECOVERY_RETRY_SECONDS)
+            if not self._shutdown.is_set():
+                self.module_runtime = self._new_module_runtime(self.module_runtime.module_adapter)
 
-        catchup_head = await self.raw_subscription.get_block_number()
-        self._catchup_until_block = catchup_head
+    async def _listen(self, start: int) -> None:
+        raw = self.raw_subscription
+        raw.buffer_live()
+        listener = asyncio.create_task(raw.subscribe())
+        replay = asyncio.create_task(self._synchronize(start))
+        stopping = asyncio.create_task(self._shutdown.wait())
+        tasks = {listener, replay, stopping}
         try:
-            await self.raw_subscription.replay_blocks(
-                replay_start_block,
-                end_block=catchup_head,
-                suppress_live_events_until=catchup_head,
-            )
-            self._health.mark_catchup_complete()
+            done, _ = await asyncio.wait(tasks, return_when=asyncio.FIRST_COMPLETED)
+            if replay in done:
+                await replay
+                if not listener.done() and not self._shutdown.is_set():
+                    self._health.mark_catchup_complete()
+                    self._ready.set()
+                    await asyncio.wait({listener, stopping}, return_when=asyncio.FIRST_COMPLETED)
+            if listener.done():
+                await listener
         finally:
-            self._catchup_until_block = None
-        self._pending_replay_start_block = None
+            # Stop the old replay before a replacement can write a checkpoint.
+            for task in tasks:
+                task.cancel()
+            await asyncio.gather(*tasks, return_exceptions=True)
+            if self._shutdown.is_set():
+                await raw.stop()
+
+    async def _synchronize(self, start: int) -> None:
+        raw = self.raw_subscription
+        await raw.wait_until_subscribed(timeout=None)
+        if start:
+            # Long backfills should not trip the startup probe. Readiness still waits.
+            self._health.mark_startup_complete()
+        head = await raw.get_block_number()
+        if start == 0:
+            checkpoint = max(head - 1, 0)
+            await self._state.checkpoint(checkpoint, initial=True)
+            logger.info("Initial checkpoint established at block %s", checkpoint)
+            await raw.resume_live()
+        else:
+            await raw.replay_blocks(start, end_block=head, suppress_live_events_until=head)
 
     async def wait_until_subscribed(self, *, timeout: float | None = None) -> None:
-        await self.raw_subscription.wait_until_subscribed(timeout=timeout)
-
-    async def get_block_number(self) -> int:
-        return await self.raw_subscription.get_block_number()
-
-    async def establish_initial_checkpoint(self) -> int:
-        head = await self.get_block_number()
-        checkpoint = self._storage().block
-        checkpoint.update(max(head - 1, 0))
-        return checkpoint.value
-
-    async def catch_up_from(self, start_block: int) -> None:
-        # Catch-up owns replay only on the runtime it started with. Once the supervisor replaces
-        # that runtime, its pending reconnect replay covers the range from the checkpoint, and a
-        # second concurrent replay on the replacement would corrupt its live-event buffer.
-        module_runtime = self.module_runtime
-        replay_start_block = start_block
-        try:
-            while not self._shutdown_requested and self.module_runtime is module_runtime:
-                try:
-                    catchup_head = await module_runtime.raw_subscription.get_block_number()
-                    if self.module_runtime is not module_runtime:
-                        return
-                    self._catchup_until_block = catchup_head
-                    await module_runtime.raw_subscription.replay_blocks(
-                        replay_start_block,
-                        end_block=catchup_head,
-                        suppress_live_events_until=catchup_head,
-                    )
-                    return
-                except RpcAvailabilityError as exc:
-                    if self._shutdown_requested or self.module_runtime is not module_runtime:
-                        return
-                    replay_start_block = max(
-                        replay_start_block,
-                        self._storage().block.value + 1,
-                    )
-                    logger.warning(
-                        "Catch-up RPC failed; retrying from block %s: %s",
-                        replay_start_block,
-                        exc,
-                    )
-                    await asyncio.sleep(RPC_RECOVERY_RETRY_SECONDS)
-        finally:
-            self._catchup_until_block = None
+        """Wait through connection replacements until the replay has finished."""
+        await asyncio.wait_for(self._ready.wait(), timeout=timeout)
+        if self._shutdown.is_set():
+            raise asyncio.CancelledError
 
     def request_shutdown(self) -> None:
-        self._shutdown_requested = True
+        self._shutdown.set()
+        self._ready.set()  # Release jobs waiting for a replay that will no longer complete.
         self.raw_subscription.request_shutdown()
-        self._module_runtime_restarted.set()
-
-    async def shutdown(self):
-        await self.raw_subscription.shutdown()
 
     async def close(self) -> None:
         self.request_shutdown()

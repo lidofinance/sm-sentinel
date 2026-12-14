@@ -1,12 +1,12 @@
 """Private Telegram previews and routing diagnostics for dry-run deployments."""
 
 import logging
-from collections.abc import Callable, Iterable
+from collections.abc import Iterable
 
 from telegram import LinkPreviewOptions, ReplyParameters
 from telegram.constants import ParseMode
 
-from sentinel.app.storage import BotStorage
+from sentinel.app.chats import Subscriptions
 from sentinel.app.telegram_bot import SentinelBot
 from sentinel.models import EventNotification
 
@@ -56,15 +56,13 @@ def routing_report(
 
 
 class DryRunDelivery:
-    def __init__(
-        self, bot: SentinelBot, storage: Callable[[], BotStorage], admin_ids: set[int]
-    ) -> None:
+    def __init__(self, bot: SentinelBot, subscriptions: Subscriptions, admin_ids: set[int]) -> None:
         self._bot = bot
-        self._storage = storage
+        self._subscriptions = subscriptions
         self._admin_ids = admin_ids
 
-    def recipients(self) -> set[int]:
-        return self._storage().dry_run_chats.all() & self._admin_ids
+    def eligible_admins(self, opted_in: set[int]) -> frozenset[int]:
+        return frozenset(opted_in.intersection(self._admin_ids))
 
     async def render_failure(self, event: EventNotification, error: Exception) -> None:
         await self.preview(
@@ -74,9 +72,9 @@ class DryRunDelivery:
     async def preview(
         self, message: str | None, report: str, *, audience: frozenset[int] | None = None
     ) -> None:
-        recipients = self.recipients()
+        recipients = self.eligible_admins(await self._subscriptions.preview_chats())
         if audience is not None:
-            recipients.intersection_update(audience)
+            recipients &= audience
         for chat_id in recipients:
             try:
                 await self._send(chat_id, message, report)
@@ -84,8 +82,6 @@ class DryRunDelivery:
                 logger.warning("Unable to deliver dry-run preview", exc_info=True)
 
     async def _send(self, chat_id: int, message: str | None, report: str) -> None:
-        if chat_id not in self.recipients():
-            return
         reply = None
         if message is not None:
             try:

@@ -5,45 +5,29 @@ from unittest.mock import AsyncMock
 
 import pytest
 from prometheus_client import CollectorRegistry
-from sqlalchemy import select
-from telegram import Update
-from telegram.error import ChatMigrated, Forbidden, NetworkError
-from telegram.ext import ApplicationBuilder
-
-from sentinel.app.application import SentinelApplication
+from sentinel.app import chats
+from sentinel.app.alertmanager_storage import AlertmanagerOutbox
+from sentinel.app.chats import AlertmanagerPreferences, ChatMigrationConflict
 from sentinel.app.context import BotContext
-from sentinel.app.alertmanager_storage import AlertmanagerOutbox, AlertmanagerPreferences
 from sentinel.app.database_models import AlertmanagerDeliveryRow, ChatMigrationRow
-from sentinel.app.storage import BotStorage, ChatStorage, create_persistence
 from sentinel.handlers.tracking import chat_migration
 from sentinel.metrics.alertmanager import AlertmanagerMetrics
 from sentinel.services.alertmanager import AlertmanagerDeliveryService
+from sqlalchemy import select
+from telegram import Update
+from telegram.error import ChatMigrated, Forbidden, NetworkError
 
 
 @pytest.fixture
-async def migrated_chat(database_factory, chat_migrations_factory, module_adapter_factory):
-    database = await database_factory()
-    application = (
-        ApplicationBuilder()
-        .application_class(SentinelApplication)
-        .token("123:TEST")
-        .persistence(create_persistence(database.path.parent))
-        .build()
-    )
-    application.chat_data[-100]["node_operators"] = {"42"}
-    storage = BotStorage(application.bot_data)
-    storage.groups.add(-100)
-    storage.node_operator_chats.subscribe("42", -100)
-    migrations = chat_migrations_factory(database, application)
+async def migrated_chat(database, subscriptions, module_adapter_factory):
+    await subscriptions.follow(-100, "group", ["42"])
     sender = AsyncMock()
     service = AlertmanagerDeliveryService(
         database=database,
-        chat_migrations=migrations,
         chain_id=1,
         module_adapter=module_adapter_factory(),
         metrics=AlertmanagerMetrics(CollectorRegistry()),
         source_ids=frozenset({"evm"}),
-        resolve_chats=lambda operator: storage.resolve_target_chats({operator}),
         send_message=sender,
     )
     async with database.transaction() as session:
@@ -53,9 +37,7 @@ async def migrated_chat(database_factory, chat_migrations_factory, module_adapte
         )
     return SimpleNamespace(
         database=database,
-        application=application,
-        migrations=migrations,
-        storage=storage,
+        subscriptions=subscriptions,
         sender=sender,
         service=service,
     )
@@ -78,7 +60,7 @@ async def test_migration_preserves_whole_queue_and_subscription_routing(migrated
     state = migrated_chat
     if trigger == "update":
         context = cast(
-            BotContext, SimpleNamespace(runtime=SimpleNamespace(chat_migrations=state.migrations))
+            BotContext, SimpleNamespace(runtime=SimpleNamespace(subscriptions=state.subscriptions))
         )
         update = cast(
             Update,
@@ -98,8 +80,8 @@ async def test_migration_preserves_whole_queue_and_subscription_routing(migrated
         state.sender.side_effect = None
         state.sender.reset_mock()
     assert await pending(state.database) == [(-200, "first"), (-200, "second")]
-    assert state.storage.resolve_target_chats({"42"}) == {-200}
-    assert state.application.chat_data[-200]["node_operators"] == {"42"}
+    assert await state.subscriptions.targets({"42"}) == {-200}
+    assert await state.subscriptions.following(-200) == {"42"}
     assert await state.service.deliver_one() is True
     assert await state.service.deliver_one() is True
     assert await state.service.deliver_one() is False
@@ -120,12 +102,12 @@ async def test_group_opt_outs_survive_chat_migration_and_block_queued_delivery(m
         await preferences.set_enabled(-200, "shared", enabled=False, default_enabled=True)
         await preferences.set_enabled(-200, "other", enabled=False, default_enabled=True)
 
-    await state.migrations.migrate(-100, -200)
-    await state.migrations.migrate(-100, -200)
+    await state.subscriptions.migrate_chat(-100, -200)
+    await state.subscriptions.migrate_chat(-100, -200)
 
     async with state.database.session() as session:
         preferences = AlertmanagerPreferences(session)
-        assert await preferences.for_chat(-100) == {}
+        assert await preferences.for_chat(-100) == await preferences.for_chat(-200)
         assert await preferences.for_chat(-200) == {
             "evm": False,
             "shared": False,
@@ -155,7 +137,7 @@ async def test_inflight_delivery_cannot_delete_migrated_queue(migrated_chat, err
     delivery = asyncio.create_task(state.service.deliver_one())
     try:
         await asyncio.wait_for(started.wait(), timeout=2)
-        await asyncio.wait_for(state.migrations.migrate(-100, -200), timeout=2)
+        await asyncio.wait_for(state.subscriptions.migrate_chat(-100, -200), timeout=2)
         release.set()
         await delivery
         assert await pending(state.database) == [(-200, "first"), (-200, "second")]
@@ -172,50 +154,36 @@ async def test_inflight_delivery_cannot_delete_migrated_queue(migrated_chat, err
         await asyncio.gather(delivery, return_exceptions=True)
 
 
-async def test_recovery_replays_migration_against_last_saved_pickle(
-    migrated_chat, chat_migrations_factory, module_adapter_factory
-):
+async def test_stale_callback_and_repeated_migration_cannot_restore_an_unfollow(migrated_chat):
     state = migrated_chat
-    state.application.mark_data_for_update_persistence(chat_ids=-100)
-    await state.application.update_persistence()
-    await state.application.persistence.flush()
-    await state.migrations.migrate(-100, -200)
-    # Simulate abrupt restart: no update_persistence/flush after the migration.
+    await state.subscriptions.migrate_chat(-100, -200)
     await state.database.close()
-    await state.database.open()
-    persisted = create_persistence(state.database.path.parent)
-    restarted = (
-        ApplicationBuilder().application_class(SentinelApplication).token("123:TEST").build()
-    )
-    restarted.bot_data.update(await persisted.get_bot_data())
-    for chat, data in (await persisted.get_chat_data()).items():
-        restarted.chat_data[chat].update(data)
-    storage = BotStorage(restarted.bot_data)
-    assert storage.resolve_target_chats({"42"}) == {-100}
-    recovery = chat_migrations_factory(state.database, restarted)
-    await recovery.recover()
-    await recovery.recover()
-    assert storage.resolve_target_chats({"42"}) == {-200}
-    sender = AsyncMock()
-    service = AlertmanagerDeliveryService(
-        database=state.database,
-        chat_migrations=recovery,
-        chain_id=1,
-        module_adapter=module_adapter_factory(),
-        metrics=AlertmanagerMetrics(CollectorRegistry()),
-        source_ids=frozenset({"evm"}),
-        resolve_chats=lambda op: storage.resolve_target_chats({op}),
-        send_message=sender,
-    )
-    assert await service.deliver_one()
-    assert await service.deliver_one()
-    assert [call.args for call in sender.await_args_list] == [(-200, "first"), (-200, "second")]
-    assert await pending(state.database) == []
-    # Replaying a permanent journal must not resurrect a later unsubscribe.
-    ChatStorage(restarted.chat_data[-200]).node_operators.unfollow("42")
-    storage.node_operator_chats.unsubscribe("42", -200)
-    await recovery.recover()
-    assert storage.resolve_target_chats({"42"}) == set()
+    await state.database.open(123)
+    assert await state.subscriptions.unfollow(-100, ["42"]) == []
+    await state.subscriptions.migrate_chat(-100, -200)
+    assert await state.subscriptions.targets() == set()
+    assert await state.service.deliver_one()
+    state.sender.assert_not_awaited()
+    async with state.database.transaction() as session:
+        prefs = AlertmanagerPreferences(session)
+        await prefs.set_enabled(-100, "evm", enabled=False, default_enabled=True)
+        assert await prefs.for_chat(-200) == {"evm": False}
+    await state.subscriptions.follow(-100, "group", ["7"])
+    assert await state.subscriptions.targets() == {-200}
+    assert await state.subscriptions.following(-200) == {"7"}
+
+
+async def test_alias_chain_rejects_reversals_and_conflicts(subscriptions):
+    await subscriptions.follow(-10, "group", ["1"])
+    await subscriptions.migrate_chat(-10, -20)
+    await subscriptions.migrate_chat(-20, -30)
+    assert await subscriptions.migrate_chat(-10, -20) == -30
+    with pytest.raises(ChatMigrationConflict):
+        await subscriptions.migrate_chat(-30, -10)
+    with pytest.raises(ChatMigrationConflict):
+        await subscriptions.migrate_chat(-10, -40)
+    assert await subscriptions.following(-10) == {"1"}
+    assert await subscriptions.targets() == {-30}
 
 
 async def test_failed_queue_migration_rolls_back_journal_and_subscriptions(
@@ -223,37 +191,38 @@ async def test_failed_queue_migration_rolls_back_journal_and_subscriptions(
 ):
     state = migrated_chat
     monkeypatch.setattr(
-        AlertmanagerOutbox, "migrate_chat_id", AsyncMock(side_effect=RuntimeError("write failed"))
+        chats, "move_alertmanager", AsyncMock(side_effect=RuntimeError("write failed"))
     )
     with pytest.raises(RuntimeError, match="write failed"):
-        await state.migrations.migrate(-100, -200)
+        await state.subscriptions.migrate_chat(-100, -200)
     async with state.database.session() as session:
         assert (await session.scalars(select(ChatMigrationRow))).all() == []
-    assert state.storage.resolve_target_chats({"42"}) == {-100}
+    assert await state.subscriptions.targets({"42"}) == {-100}
     assert await pending(state.database) == [(-100, "first"), (-100, "second")]
 
 
-async def test_cancelled_migration_finishes_before_releasing_state_lock(migrated_chat, monkeypatch):
+async def test_cancelled_migration_rolls_back_subscriptions_and_queue(migrated_chat, monkeypatch):
     state = migrated_chat
     entered, release = asyncio.Event(), asyncio.Event()
-    original = AlertmanagerOutbox.migrate_chat_id
+    original = chats.move_alertmanager
 
     async def delayed(outbox, old, new):
         await original(outbox, old, new)
         entered.set()
         await release.wait()
 
-    monkeypatch.setattr(AlertmanagerOutbox, "migrate_chat_id", delayed)
-    task = asyncio.create_task(state.migrations.migrate(-100, -200))
+    monkeypatch.setattr(chats, "move_alertmanager", delayed)
+    task = asyncio.create_task(state.subscriptions.migrate_chat(-100, -200))
     try:
         await asyncio.wait_for(entered.wait(), timeout=2)
         task.cancel()
         release.set()
         with pytest.raises(asyncio.CancelledError):
             await task
-        assert state.storage.resolve_target_chats({"42"}) == {-200}
-        assert await pending(state.database) == [(-200, "first"), (-200, "second")]
-        assert not state.migrations.state_lock.locked()
+        assert await state.subscriptions.targets({"42"}) == {-100}
+        assert await pending(state.database) == [(-100, "first"), (-100, "second")]
+        await state.subscriptions.migrate_chat(-100, -200)
+        assert await state.subscriptions.targets() == {-200}
     finally:
         release.set()
         await asyncio.gather(task, return_exceptions=True)
@@ -273,3 +242,14 @@ async def test_conflicting_chat_migration_drops_delivery_without_blocking_queue(
         (-100, "first"),
         (-100, "second"),
     ]
+
+
+async def test_old_follow_after_new_group_departure_does_not_resume_delivery(subscriptions):
+    await subscriptions.follow(-10, "group", ["1"])
+    await subscriptions.migrate_chat(-10, -20)
+    await subscriptions.membership(-20, "supergroup", False)
+    await subscriptions.follow(-10, "group", ["2"])
+    assert await subscriptions.following(-20) == {"1", "2"}
+    assert await subscriptions.targets() == set()
+    await subscriptions.membership(-20, "supergroup", True)
+    assert await subscriptions.targets() == {-20}

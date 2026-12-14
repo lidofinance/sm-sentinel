@@ -4,38 +4,34 @@ from unittest.mock import AsyncMock, Mock
 
 import pytest
 from prometheus_client import CollectorRegistry
-
-from sentinel.metrics.alertmanager import AlertmanagerMetrics
-from telegram.error import BadRequest, Forbidden, NetworkError, RetryAfter, TimedOut
-
 from sentinel.alertmanager import AlertStatus, OperatorAlert
 from sentinel.app.alertmanager_storage import (
     REQUEST_DEDUP_SECONDS,
     AlertmanagerOutbox,
     AlertmanagerOutboxFull,
-    AlertmanagerPreferences,
 )
+from sentinel.app.chats import AlertmanagerPreferences, Subscriptions
+from sentinel.app.database import RuntimeIdentity
+from sentinel.app.database_models import ChatRow, SubscriptionRow
 from sentinel.app.dry_run import DryRunDelivery
-from sentinel.app.storage import BotStorage, RuntimeIdentity
+from sentinel.metrics.alertmanager import AlertmanagerMetrics
 from sentinel.module_types import ModuleType
 from sentinel.services.alertmanager import (
-    AlertmanagerDeliveryService,
     AlertmanagerBatchTooLarge,
+    AlertmanagerDeliveryService,
     AlertmanagerScopeMismatch,
     AlertmanagerScopeUnavailable,
     AlertmanagerSubmission,
 )
+from sqlalchemy import event as sql_event
+from sqlalchemy import insert
+from telegram.error import BadRequest, Forbidden, NetworkError, RetryAfter, TimedOut
 
 
 def make_alert(operator_id="42", title="Missed duties"):
     return OperatorAlert(
         1, 3, operator_id, "MissedAttestations", AlertStatus.FIRING, title, "30 validators"
     )
-
-
-@pytest.fixture
-async def database(database_factory):
-    return await database_factory()
 
 
 async def pending_count(database):
@@ -48,19 +44,51 @@ async def pending_for_source(database, source):
         return await AlertmanagerOutbox(session).pending_for_source(source)
 
 
-async def test_delivery_goes_only_to_each_operators_subscribers(
-    database, module_adapter_factory, chat_migrations_factory
+async def test_batch_fanout_uses_one_subscription_query_and_one_bulk_insert(
+    database, module_adapter_factory
 ):
-    targets = {"42": {100}, "7": {200}}
-    sender = AsyncMock()
+    chats = range(1, 501)
+    async with database.transaction() as session:
+        await session.execute(
+            insert(ChatRow),
+            [dict(chat_id=chat, kind="private", active=True) for chat in chats],
+        )
+        await session.execute(
+            insert(SubscriptionRow),
+            [dict(chat_id=chat, operator_id=str(chat % 10)) for chat in chats],
+        )
+        await AlertmanagerPreferences(session).set_enabled(
+            1, "evm", enabled=False, default_enabled=True
+        )
     service = AlertmanagerDeliveryService(
-        chat_migrations=chat_migrations_factory(database),
+        chain_id=1,
+        module_adapter=module_adapter_factory(),
+        metrics=AlertmanagerMetrics(CollectorRegistry()),
+        database=database,
+        source_ids=frozenset({"evm"}),
+        send_message=AsyncMock(),
+    )
+    calls = []
+    sql_event.listen(
+        database.engine.sync_engine, "before_cursor_execute", lambda *args: calls.append(args[2])
+    )
+    result = await service.submit("evm", "many", tuple(make_alert(str(n)) for n in range(10)))
+    assert result.queued_messages == 499
+    assert sum("FROM subscriptions" in sql for sql in calls) == 1
+    assert sum("INSERT INTO alertmanager_deliveries" in sql for sql in calls) == 1
+    assert len(calls) <= 11
+
+
+async def test_delivery_goes_only_to_each_operators_subscribers(database, module_adapter_factory):
+    sender = AsyncMock()
+    await Subscriptions(database).follow(100, "private", ["42"])
+    await Subscriptions(database).follow(200, "private", ["7"])
+    service = AlertmanagerDeliveryService(
         chain_id=1,
         module_adapter=module_adapter_factory(),
         metrics=AlertmanagerMetrics(CollectorRegistry()),
         database=database,
         source_ids=frozenset({"evm", "other"}),
-        resolve_chats=lambda operator_id: targets[operator_id],
         send_message=sender,
     )
     await service.submit("evm", "batch", (make_alert(), make_alert("7", "Other operator")))
@@ -77,24 +105,19 @@ async def test_delivery_goes_only_to_each_operators_subscribers(
 
 
 async def test_source_opt_out_applies_at_enqueue_and_delivery_for_one_chat(
-    database, module_adapter_factory, chat_migrations_factory, caplog
+    database, module_adapter_factory, caplog
 ):
     caplog.set_level("INFO", logger="sentinel.services.alertmanager")
-    storage = BotStorage({})
-    subscriptions = {100: {"42", "7"}, 200: {"42"}}
-    for chat_id, operator_ids in subscriptions.items():
-        storage.users.add(chat_id)
-        for operator_id in operator_ids:
-            storage.node_operator_chats.subscribe(operator_id, chat_id)
+    storage = Subscriptions(database)
+    await storage.follow(100, "private", ["42", "7"])
+    await storage.follow(200, "private", ["42"])
     sender = AsyncMock()
     service = AlertmanagerDeliveryService(
-        chat_migrations=chat_migrations_factory(database),
         chain_id=1,
         module_adapter=module_adapter_factory(),
         metrics=AlertmanagerMetrics(CollectorRegistry()),
         database=database,
         source_ids=frozenset({"evm", "other"}),
-        resolve_chats=lambda operator_id: storage.resolve_target_chats({operator_id}),
         send_message=sender,
     )
     alerts = (make_alert(), make_alert("7", "Other operator"))
@@ -116,7 +139,7 @@ async def test_source_opt_out_applies_at_enqueue_and_delivery_for_one_chat(
         (200, False),
         (100, False),
     ]
-    assert storage.resolve_target_chats({"7"}) == {100}
+    assert await storage.targets(["7"]) == {100}
     assert await pending_count(database) == 0
     assert [
         (record.stage, record.source_id, record.node_operator_id, record.chat_id)
@@ -137,18 +160,18 @@ async def test_source_opt_out_applies_at_enqueue_and_delivery_for_one_chat(
 
 
 async def test_curated_source_requires_opt_in_at_enqueue_and_delivery(
-    database_factory, module_adapter_factory, chat_migrations_factory
+    database_factory, module_adapter_factory
 ):
     database = await database_factory(identity=RuntimeIdentity(1, "0x1234", ModuleType.CURATED))
     sender = AsyncMock()
+    await Subscriptions(database).follow(100, "private", ["42"])
+    await Subscriptions(database).follow(200, "private", ["42"])
     service = AlertmanagerDeliveryService(
         database=database,
-        chat_migrations=chat_migrations_factory(database),
         chain_id=1,
         module_adapter=module_adapter_factory(),
         metrics=AlertmanagerMetrics(CollectorRegistry()),
         source_ids=frozenset({"evm", "other"}),
-        resolve_chats=lambda _: {100, 200},
         send_message=sender,
     )
     alerts = (make_alert(),)
@@ -168,19 +191,19 @@ async def test_curated_source_requires_opt_in_at_enqueue_and_delivery(
 
 
 async def test_completed_chats_are_not_repeated_after_restart(
-    tmp_path, database_factory, module_adapter_factory, chat_migrations_factory
+    tmp_path, database_factory, module_adapter_factory
 ):
     path = tmp_path / "sentinel.sqlite3"
     database = await database_factory(path)
     sender = AsyncMock()
+    await Subscriptions(database).follow(100, "private", ["42"])
+    await Subscriptions(database).follow(200, "private", ["42"])
     service = AlertmanagerDeliveryService(
-        chat_migrations=chat_migrations_factory(database),
         chain_id=1,
         module_adapter=module_adapter_factory(),
         metrics=AlertmanagerMetrics(CollectorRegistry()),
         database=database,
         source_ids=frozenset({"evm", "other"}),
-        resolve_chats=lambda _: {100, 200},
         send_message=sender,
     )
     await service.submit("evm", "batch", (make_alert(),))
@@ -191,13 +214,11 @@ async def test_completed_chats_are_not_repeated_after_restart(
     try:
         restarted_sender = AsyncMock()
         restarted = AlertmanagerDeliveryService(
-            chat_migrations=chat_migrations_factory(database),
             chain_id=1,
             module_adapter=module_adapter_factory(),
             metrics=AlertmanagerMetrics(CollectorRegistry()),
             database=database,
             source_ids=frozenset({"evm", "other"}),
-            resolve_chats=lambda _: {100, 200},
             send_message=restarted_sender,
         )
         assert (await restarted.submit("evm", "batch", (make_alert(),))).accepted is False
@@ -220,19 +241,19 @@ async def test_completed_chats_are_not_repeated_after_restart(
     ],
 )
 async def test_final_ptb_error_is_not_retried_and_does_not_block_following_messages(
-    database, module_adapter_factory, chat_migrations_factory, error, caplog
+    database, module_adapter_factory, error, caplog
 ):
     now = [100.0]
     sender = AsyncMock(side_effect=[error, None, None, None])
     registry = CollectorRegistry()
+    await Subscriptions(database).follow(100, "private", ["42"])
+    await Subscriptions(database).follow(200, "private", ["42"])
     service = AlertmanagerDeliveryService(
-        chat_migrations=chat_migrations_factory(database),
         chain_id=1,
         module_adapter=module_adapter_factory(),
         metrics=AlertmanagerMetrics(registry),
         database=database,
         source_ids=frozenset({"evm"}),
-        resolve_chats=lambda _: {100, 200},
         send_message=sender,
         clock=lambda: now[0],
     )
@@ -262,18 +283,15 @@ async def test_final_ptb_error_is_not_retried_and_does_not_block_following_messa
     assert "Alertmanager notification delivery failed" in caplog.text
 
 
-async def test_cancellation_during_send_keeps_the_delivery(
-    database, module_adapter_factory, chat_migrations_factory
-):
+async def test_cancellation_during_send_keeps_the_delivery(database, module_adapter_factory):
     sender = AsyncMock(side_effect=asyncio.CancelledError)
+    await Subscriptions(database).follow(100, "private", ["42"])
     service = AlertmanagerDeliveryService(
-        chat_migrations=chat_migrations_factory(database),
         chain_id=1,
         module_adapter=module_adapter_factory(),
         metrics=AlertmanagerMetrics(CollectorRegistry()),
         database=database,
         source_ids=frozenset({"evm", "other"}),
-        resolve_chats=lambda _: {100},
         send_message=sender,
     )
     await service.submit("evm", "batch", (make_alert(),))
@@ -283,22 +301,20 @@ async def test_cancellation_during_send_keeps_the_delivery(
 
 
 async def test_unsubscribe_is_respected_for_already_queued_deliveries(
-    database, module_adapter_factory, chat_migrations_factory, caplog
+    database, module_adapter_factory, caplog
 ):
-    targets = {100}
     sender = AsyncMock()
+    await Subscriptions(database).follow(100, "private", ["42"])
     service = AlertmanagerDeliveryService(
-        chat_migrations=chat_migrations_factory(database),
         chain_id=1,
         module_adapter=module_adapter_factory(),
         metrics=AlertmanagerMetrics(CollectorRegistry()),
         database=database,
         source_ids=frozenset({"evm", "other"}),
-        resolve_chats=lambda _: set(targets),
         send_message=sender,
     )
     await service.submit("evm", "batch", (make_alert(),))
-    targets.clear()
+    await Subscriptions(database).unfollow(100, ["42"])
     with caplog.at_level("INFO", logger="sentinel.services.alertmanager"):
         await service.deliver_one()
     sender.assert_not_awaited()
@@ -309,18 +325,15 @@ async def test_unsubscribe_is_respected_for_already_queued_deliveries(
     ]
 
 
-async def test_submission_reports_queued_message_count(
-    database, module_adapter_factory, chat_migrations_factory
-):
-    targets = {"42": {100, 200}, "5555": set()}
+async def test_submission_reports_queued_message_count(database, module_adapter_factory):
+    await Subscriptions(database).follow(100, "private", ["42"])
+    await Subscriptions(database).follow(200, "private", ["42"])
     service = AlertmanagerDeliveryService(
-        chat_migrations=chat_migrations_factory(database),
         chain_id=1,
         module_adapter=module_adapter_factory(),
         metrics=AlertmanagerMetrics(CollectorRegistry()),
         database=database,
         source_ids=frozenset({"evm"}),
-        resolve_chats=lambda operator_id: targets[operator_id],
         send_message=AsyncMock(),
     )
 
@@ -336,18 +349,15 @@ async def test_submission_reports_queued_message_count(
     assert await pending_count(database) == 2
 
 
-async def test_blocked_bot_does_not_retry_forever(
-    database, module_adapter_factory, chat_migrations_factory
-):
+async def test_blocked_bot_does_not_retry_forever(database, module_adapter_factory):
     sender = AsyncMock(side_effect=Forbidden("blocked"))
+    await Subscriptions(database).follow(100, "private", ["42"])
     service = AlertmanagerDeliveryService(
-        chat_migrations=chat_migrations_factory(database),
         chain_id=1,
         module_adapter=module_adapter_factory(),
         metrics=AlertmanagerMetrics(CollectorRegistry()),
         database=database,
         source_ids=frozenset({"evm", "other"}),
-        resolve_chats=lambda _: {100},
         send_message=sender,
     )
     await service.submit("evm", "batch", (make_alert(),))
@@ -355,18 +365,15 @@ async def test_blocked_bot_does_not_retry_forever(
     assert await pending_count(database) == 0
 
 
-async def test_dedup_does_not_suppress_future_reminders_forever(
-    database, module_adapter_factory, chat_migrations_factory
-):
+async def test_dedup_does_not_suppress_future_reminders_forever(database, module_adapter_factory):
     now = [100.0]
+    await Subscriptions(database).follow(100, "private", ["42"])
     service = AlertmanagerDeliveryService(
-        chat_migrations=chat_migrations_factory(database),
         chain_id=1,
         module_adapter=module_adapter_factory(),
         metrics=AlertmanagerMetrics(CollectorRegistry()),
         database=database,
         source_ids=frozenset({"evm", "other"}),
-        resolve_chats=lambda _: {100},
         send_message=AsyncMock(),
         clock=lambda: now[0],
     )
@@ -378,17 +385,16 @@ async def test_dedup_does_not_suppress_future_reminders_forever(
 
 
 async def test_pending_batches_are_deduplicated_even_after_retry_window(
-    database, module_adapter_factory, chat_migrations_factory
+    database, module_adapter_factory
 ):
     now = [100.0]
+    await Subscriptions(database).follow(100, "private", ["42"])
     service = AlertmanagerDeliveryService(
-        chat_migrations=chat_migrations_factory(database),
         chain_id=1,
         module_adapter=module_adapter_factory(),
         metrics=AlertmanagerMetrics(CollectorRegistry()),
         database=database,
         source_ids=frozenset({"evm", "other"}),
-        resolve_chats=lambda _: {100},
         send_message=AsyncMock(),
         clock=lambda: now[0],
     )
@@ -400,17 +406,17 @@ async def test_pending_batches_are_deduplicated_even_after_retry_window(
 
 @pytest.mark.parametrize("limit", ["MAX_PENDING_DELIVERIES", "MAX_PENDING_PER_SOURCE"])
 async def test_batch_exceeding_empty_queue_capacity_is_rejected(
-    database, monkeypatch, limit, module_adapter_factory, chat_migrations_factory
+    database, monkeypatch, limit, module_adapter_factory
 ):
     monkeypatch.setattr(f"sentinel.app.alertmanager_storage.{limit}", 1)
+    await Subscriptions(database).follow(100, "private", ["42"])
+    await Subscriptions(database).follow(200, "private", ["42"])
     service = AlertmanagerDeliveryService(
-        chat_migrations=chat_migrations_factory(database),
         chain_id=1,
         module_adapter=module_adapter_factory(),
         metrics=AlertmanagerMetrics(CollectorRegistry()),
         database=database,
         source_ids=frozenset({"evm", "other"}),
-        resolve_chats=lambda _: {100, 200},
         send_message=AsyncMock(),
     )
     with pytest.raises(AlertmanagerBatchTooLarge):
@@ -420,17 +426,17 @@ async def test_batch_exceeding_empty_queue_capacity_is_rejected(
 
 @pytest.mark.parametrize("limit", ["MAX_PENDING_DELIVERIES", "MAX_PENDING_PER_SOURCE"])
 async def test_full_queue_accepts_whole_batch_after_capacity_is_released(
-    database, monkeypatch, limit, module_adapter_factory, chat_migrations_factory
+    database, monkeypatch, limit, module_adapter_factory
 ):
     monkeypatch.setattr(f"sentinel.app.alertmanager_storage.{limit}", 2)
+    await Subscriptions(database).follow(100, "private", ["42", "7"])
+    await Subscriptions(database).follow(200, "private", ["42"])
     service = AlertmanagerDeliveryService(
-        chat_migrations=chat_migrations_factory(database),
         chain_id=1,
         module_adapter=module_adapter_factory(),
         metrics=AlertmanagerMetrics(CollectorRegistry()),
         database=database,
         source_ids=frozenset({"evm"}),
-        resolve_chats=lambda operator: {100} if operator == "7" else {100, 200},
         send_message=AsyncMock(),
     )
     await service.submit("evm", "first", (make_alert("7"),))
@@ -443,17 +449,16 @@ async def test_full_queue_accepts_whole_batch_after_capacity_is_released(
 
 
 async def test_text_splitting_counts_towards_batch_capacity(
-    database, monkeypatch, module_adapter_factory, chat_migrations_factory
+    database, monkeypatch, module_adapter_factory
 ):
     monkeypatch.setattr("sentinel.app.alertmanager_storage.MAX_PENDING_PER_SOURCE", 1)
+    await Subscriptions(database).follow(100, "private", ["42"])
     service = AlertmanagerDeliveryService(
-        chat_migrations=chat_migrations_factory(database),
         chain_id=1,
         module_adapter=module_adapter_factory(),
         metrics=AlertmanagerMetrics(CollectorRegistry()),
         database=database,
         source_ids=frozenset({"evm"}),
-        resolve_chats=lambda _: {100},
         send_message=AsyncMock(),
     )
     with pytest.raises(AlertmanagerBatchTooLarge):
@@ -463,42 +468,39 @@ async def test_text_splitting_counts_towards_batch_capacity(
 
 @pytest.mark.parametrize("elapsed", [0, REQUEST_DEDUP_SECONDS * 2])
 async def test_retry_acknowledges_original_batch_when_new_subscribers_exceed_capacity(
-    database, monkeypatch, elapsed, module_adapter_factory, chat_migrations_factory
+    database, monkeypatch, elapsed, module_adapter_factory
 ):
     monkeypatch.setattr("sentinel.app.alertmanager_storage.MAX_PENDING_PER_SOURCE", 1)
-    chats = {100}
     now = [100.0]
+    await Subscriptions(database).follow(100, "private", ["42"])
     service = AlertmanagerDeliveryService(
-        chat_migrations=chat_migrations_factory(database),
         chain_id=1,
         module_adapter=module_adapter_factory(),
         metrics=AlertmanagerMetrics(CollectorRegistry()),
         database=database,
         source_ids=frozenset({"evm"}),
-        resolve_chats=lambda _: chats,
         send_message=AsyncMock(),
         clock=lambda: now[0],
     )
     assert (await service.submit("evm", "batch", (make_alert(),))).accepted is True
-    chats.add(200)
+    await Subscriptions(database).follow(200, "private", ["42"])
     now[0] += elapsed
     assert (await service.submit("evm", "batch", (make_alert(),))).accepted is False
     assert await pending_count(database) == 1
 
 
 async def test_identical_payloads_from_different_sources_have_independent_receipts(
-    database, module_adapter_factory, chat_migrations_factory
+    database, module_adapter_factory
 ):
     now = [100.0]
     sender = AsyncMock()
+    await Subscriptions(database).follow(100, "private", ["42"])
     service = AlertmanagerDeliveryService(
-        chat_migrations=chat_migrations_factory(database),
         chain_id=1,
         module_adapter=module_adapter_factory(),
         metrics=AlertmanagerMetrics(CollectorRegistry()),
         database=database,
         source_ids=frozenset({"evm", "other"}),
-        resolve_chats=lambda _: {100},
         send_message=sender,
         clock=lambda: now[0],
     )
@@ -513,29 +515,26 @@ async def test_identical_payloads_from_different_sources_have_independent_receip
 
 
 async def test_revoked_source_is_paused_without_blocking_another_source_in_the_same_chat(
-    database, module_adapter_factory, chat_migrations_factory
+    database, module_adapter_factory
 ):
     sender = AsyncMock()
+    await Subscriptions(database).follow(100, "private", ["42"])
     original = AlertmanagerDeliveryService(
-        chat_migrations=chat_migrations_factory(database),
         chain_id=1,
         module_adapter=module_adapter_factory(),
         metrics=AlertmanagerMetrics(CollectorRegistry()),
         database=database,
         source_ids=frozenset({"evm", "other"}),
-        resolve_chats=lambda _: {100},
         send_message=sender,
     )
     await original.submit("evm", "one", (make_alert(),))
     await original.submit("other", "two", (make_alert(),))
     restarted = AlertmanagerDeliveryService(
-        chat_migrations=chat_migrations_factory(database),
         chain_id=1,
         module_adapter=module_adapter_factory(),
         metrics=AlertmanagerMetrics(CollectorRegistry()),
         database=database,
         source_ids=frozenset({"other"}),
-        resolve_chats=lambda _: {100},
         send_message=sender,
     )
     assert await restarted.deliver_one() is True
@@ -548,17 +547,16 @@ async def test_revoked_source_is_paused_without_blocking_another_source_in_the_s
 
 
 async def test_one_sources_queue_quota_does_not_consume_anothers(
-    database, monkeypatch, module_adapter_factory, chat_migrations_factory
+    database, monkeypatch, module_adapter_factory
 ):
     monkeypatch.setattr("sentinel.app.alertmanager_storage.MAX_PENDING_PER_SOURCE", 1)
+    await Subscriptions(database).follow(100, "private", ["42"])
     service = AlertmanagerDeliveryService(
-        chat_migrations=chat_migrations_factory(database),
         chain_id=1,
         module_adapter=module_adapter_factory(),
         metrics=AlertmanagerMetrics(CollectorRegistry()),
         database=database,
         source_ids=frozenset({"evm", "other"}),
-        resolve_chats=lambda _: {100},
         send_message=AsyncMock(),
     )
     await service.submit("evm", "one", (make_alert(),))
@@ -570,19 +568,19 @@ async def test_one_sources_queue_quota_does_not_consume_anothers(
 
 
 async def test_parallel_retries_commit_one_batch_across_sessions(
-    database, database_factory, module_adapter_factory, chat_migrations_factory
+    database, database_factory, module_adapter_factory
 ):
     another = await database_factory(database.path, database.identity)
-    # Separate services/locks: SQLite, not the in-process migration lock, must serialize dedup.
+    # Separate services share only the SQLite file.
+    await Subscriptions(database).follow(100, "private", ["42"])
+    await Subscriptions(database).follow(200, "private", ["42"])
     services = [
         AlertmanagerDeliveryService(
-            chat_migrations=chat_migrations_factory(db),
             chain_id=1,
             module_adapter=module_adapter_factory(),
             database=db,
             metrics=AlertmanagerMetrics(CollectorRegistry()),
             source_ids=frozenset({"evm"}),
-            resolve_chats=lambda _: {100, 200},
             send_message=AsyncMock(),
         )
         for db in (database, another)
@@ -597,19 +595,18 @@ async def test_parallel_retries_commit_one_batch_across_sessions(
 
 @pytest.mark.parametrize("limit", ["MAX_PENDING_DELIVERIES", "MAX_PENDING_PER_SOURCE"])
 async def test_parallel_batches_cannot_exceed_queue_quota(
-    database, database_factory, monkeypatch, limit, module_adapter_factory, chat_migrations_factory
+    database, database_factory, monkeypatch, limit, module_adapter_factory
 ):
     monkeypatch.setattr(f"sentinel.app.alertmanager_storage.{limit}", 1)
     another = await database_factory(database.path, database.identity)
+    await Subscriptions(database).follow(100, "private", ["42"])
     services = [
         AlertmanagerDeliveryService(
-            chat_migrations=chat_migrations_factory(database),
             chain_id=1,
             module_adapter=module_adapter_factory(),
             database=db,
             metrics=AlertmanagerMetrics(CollectorRegistry()),
             source_ids=frozenset({"evm"}),
-            resolve_chats=lambda _: {100},
             send_message=AsyncMock(),
         )
         for db in (database, another)
@@ -627,19 +624,18 @@ async def test_parallel_batches_cannot_exceed_queue_quota(
 
 
 async def test_waiting_for_sqlite_writer_does_not_block_event_loop(
-    database, module_adapter_factory, chat_migrations_factory
+    database, module_adapter_factory
 ):
     import sqlite3
     import time
 
+    await Subscriptions(database).follow(100, "private", ["42"])
     service = AlertmanagerDeliveryService(
-        chat_migrations=chat_migrations_factory(database),
         chain_id=1,
         module_adapter=module_adapter_factory(),
         database=database,
         metrics=AlertmanagerMetrics(CollectorRegistry()),
         source_ids=frozenset({"evm"}),
-        resolve_chats=lambda _: {100},
         send_message=AsyncMock(),
     )
     connection = sqlite3.connect(database.path)
@@ -657,23 +653,20 @@ async def test_waiting_for_sqlite_writer_does_not_block_event_loop(
     assert await pending_count(database) == 1
 
 
-async def test_network_send_does_not_hold_database_transaction(
-    database, module_adapter_factory, chat_migrations_factory
-):
+async def test_network_send_does_not_hold_database_transaction(database, module_adapter_factory):
     from sqlalchemy import text
 
     async def send(_chat, _message):
         async with database.transaction() as session:
             assert await session.scalar(text("SELECT 1")) == 1
 
+    await Subscriptions(database).follow(100, "private", ["42"])
     service = AlertmanagerDeliveryService(
-        chat_migrations=chat_migrations_factory(database),
         chain_id=1,
         module_adapter=module_adapter_factory(),
         database=database,
         metrics=AlertmanagerMetrics(CollectorRegistry()),
         source_ids=frozenset({"evm"}),
-        resolve_chats=lambda _: {100},
         send_message=send,
     )
     await service.submit("evm", "one", (make_alert(),))
@@ -684,17 +677,17 @@ async def test_network_send_does_not_hold_database_transaction(
 @pytest.mark.parametrize("field, value", [("chain_id", 560048), ("staking_module_id", 1)])
 @pytest.mark.parametrize("duplicate", [False, True])
 async def test_scope_validation_rejects_entire_batch_before_fanout_or_deduplication(
-    database, module_adapter_factory, field, value, duplicate, chat_migrations_factory
+    database, module_adapter_factory, field, value, duplicate, monkeypatch
 ):
-    resolve = Mock(return_value={100})
+    resolve = AsyncMock(return_value={"42": {100}})
+    monkeypatch.setattr("sentinel.services.alertmanager.subscribers_by_operator", resolve)
+    await Subscriptions(database).follow(100, "private", ["42"])
     service = AlertmanagerDeliveryService(
-        chat_migrations=chat_migrations_factory(database),
         database=database,
         chain_id=1,
         module_adapter=module_adapter_factory(),
         metrics=AlertmanagerMetrics(CollectorRegistry()),
         source_ids=frozenset({"evm"}),
-        resolve_chats=resolve,
         send_message=AsyncMock(),
     )
     if duplicate:
@@ -712,21 +705,20 @@ async def test_scope_validation_rejects_entire_batch_before_fanout_or_deduplicat
 
 
 async def test_persisted_queue_delivers_while_new_webhooks_wait_for_registration(
-    database, module_adapter_factory, chat_migrations_factory
+    database, module_adapter_factory
 ):
     async with database.transaction() as session:
         outbox = AlertmanagerOutbox(session)
         await outbox.enqueue_new("evm", "old", [("42", 100, "persisted")], now=0)
     adapter = module_adapter_factory(None)
     sender = AsyncMock()
+    await Subscriptions(database).follow(100, "private", ["42"])
     service = AlertmanagerDeliveryService(
-        chat_migrations=chat_migrations_factory(database),
         database=database,
         chain_id=1,
         module_adapter=adapter,
         metrics=AlertmanagerMetrics(CollectorRegistry()),
         source_ids=frozenset({"evm"}),
-        resolve_chats=lambda _: {100},
         send_message=sender,
     )
     with pytest.raises(AlertmanagerScopeUnavailable):
@@ -748,17 +740,16 @@ async def test_persisted_queue_delivers_while_new_webhooks_wait_for_registration
 
 @pytest.mark.parametrize("submit_before_wait", [False, True])
 async def test_idle_worker_waits_without_polling_and_wakes_for_new_deliveries(
-    database, module_adapter_factory, chat_migrations_factory, monkeypatch, submit_before_wait
+    database, module_adapter_factory, monkeypatch, submit_before_wait
 ):
     sender = AsyncMock()
+    await Subscriptions(database).follow(100, "private", ["42"])
     service = AlertmanagerDeliveryService(
         database=database,
-        chat_migrations=chat_migrations_factory(database),
         chain_id=1,
         module_adapter=module_adapter_factory(),
         metrics=AlertmanagerMetrics(CollectorRegistry()),
         source_ids=frozenset({"evm"}),
-        resolve_chats=lambda _: {100},
         send_message=sender,
     )
     first_empty, next_empty, resume = asyncio.Event(), asyncio.Event(), asyncio.Event()
@@ -796,19 +787,18 @@ async def test_idle_worker_waits_without_polling_and_wakes_for_new_deliveries(
 
 
 async def test_worker_survives_errors_and_retries_with_backoff(
-    database, module_adapter_factory, chat_migrations_factory, monkeypatch
+    database, module_adapter_factory, monkeypatch
 ):
     from sqlalchemy.exc import OperationalError
 
     sender = AsyncMock()
+    await Subscriptions(database).follow(100, "private", ["42"])
     service = AlertmanagerDeliveryService(
         database=database,
-        chat_migrations=chat_migrations_factory(database),
         chain_id=1,
         module_adapter=module_adapter_factory(),
         metrics=AlertmanagerMetrics(CollectorRegistry()),
         source_ids=frozenset({"evm"}),
-        resolve_chats=lambda _: {100},
         send_message=sender,
     )
     await service.submit("evm", "batch", (make_alert(),))
@@ -836,26 +826,28 @@ async def test_worker_survives_errors_and_retries_with_backoff(
 
 
 async def test_dry_run_delivers_subscribers_first_and_rechecks_preview_access(
-    database, module_adapter_factory, chat_migrations_factory
+    database, module_adapter_factory
 ):
-    storage = BotStorage({"dry_run_chats": {42, 43}})
+    storage = Subscriptions(database)
+    await storage.preview_setting(42, True)
+    await storage.preview_setting(43, True)
     admins = {42}
     bot = Mock(
         markdown_part_count=Mock(return_value=1),
         send_message=AsyncMock(return_value=Mock(message_id=7)),
     )
-    preview = DryRunDelivery(bot, lambda: storage, admins)
+    preview = DryRunDelivery(bot, storage, admins)
     sender = AsyncMock()
     options = dict(
-        chat_migrations=chat_migrations_factory(database),
         database=database,
         chain_id=1,
         module_adapter=module_adapter_factory(),
         metrics=AlertmanagerMetrics(CollectorRegistry()),
         source_ids=frozenset({"evm"}),
-        resolve_chats=lambda operator: {100, 200} if operator == "42" else set(),
         send_message=sender,
     )
+    await Subscriptions(database).follow(100, "private", ["42"])
+    await Subscriptions(database).follow(200, "private", ["42"])
     service = AlertmanagerDeliveryService(**options, dry_run=preview)
     async with database.transaction() as session:
         await AlertmanagerOutbox(session).enqueue_new(
@@ -894,7 +886,7 @@ async def test_dry_run_delivers_subscribers_first_and_rechecks_preview_access(
     admins.clear()
     assert await service.deliver_one()
     admins.add(42)
-    storage.dry_run_chats.remove(42)
+    await storage.preview_setting(42, False)
     assert await service.deliver_one()
     assert await pending_count(database) == 0
     assert bot.send_message.await_count == 4
@@ -905,21 +897,20 @@ async def test_dry_run_delivers_subscribers_first_and_rechecks_preview_access(
 
 
 async def test_failed_batch_only_reports_render_error_and_preserves_retry(
-    database, module_adapter_factory, chat_migrations_factory, monkeypatch
+    database, module_adapter_factory, monkeypatch
 ):
-    storage = BotStorage({"dry_run_chats": {42}})
+    await Subscriptions(database).preview_setting(42, True)
     bot = Mock(send_message=AsyncMock())
     sender = AsyncMock()
+    await Subscriptions(database).follow(100, "private", ["42", "7"])
     service = AlertmanagerDeliveryService(
-        chat_migrations=chat_migrations_factory(database),
         database=database,
         chain_id=1,
         module_adapter=module_adapter_factory(),
         metrics=AlertmanagerMetrics(CollectorRegistry()),
         source_ids=frozenset({"evm"}),
-        resolve_chats=lambda _: {100},
         send_message=sender,
-        dry_run=DryRunDelivery(bot, lambda: storage, {42}),
+        dry_run=DryRunDelivery(bot, Subscriptions(database), {42}),
     )
     alerts = (make_alert(), make_alert("7"))
     with monkeypatch.context() as patch:

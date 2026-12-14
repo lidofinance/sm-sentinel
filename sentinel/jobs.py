@@ -4,14 +4,12 @@ from collections.abc import Callable
 from datetime import UTC, datetime, time, timedelta
 from typing import TYPE_CHECKING
 
-from telegram.ext import Application
-
+from sentinel.app.application import SentinelApplication
 from sentinel.app.secrets import (
     SECRET_WATCH_INTERVAL_SECONDS,
     SecretBundle,
     read_secret_version,
 )
-from sentinel.app.storage import BotStorage
 from sentinel.config import Config
 from sentinel.metrics.jobs import JobMetricsMiddleware
 from sentinel.metrics.registry import DEFAULT_METRICS
@@ -49,7 +47,7 @@ class JobContext:
         self._metrics = DEFAULT_JOB_METRICS
         self._deposit_digest_lock = asyncio.Lock()
 
-    async def schedule(self, app: Application):
+    async def schedule(self, app: SentinelApplication):
         if app.job_queue is None:
             raise RuntimeError("Application job queue is not configured")
 
@@ -62,15 +60,9 @@ class JobContext:
             self._now(),
             self._config.deposit_digest_time,
         )
-        storage = BotStorage(app.bot_data)
-        completed_for = storage.scheduled_jobs.completed_for(DEPOSIT_DIGEST_JOB_NAME)
-        pending_digest = storage.digests.events(DigestGroups.DEPOSITED_SIGNING_KEYS)
-        if completed_for is None and not pending_digest:
-            storage.scheduled_jobs.mark_completed(
-                DEPOSIT_DIGEST_JOB_NAME,
-                latest_due,
-            )
-        elif completed_for is None or completed_for < latest_due:
+        if await app.runtime.chain_state.digest_due(
+            DigestGroups.DEPOSITED_SIGNING_KEYS, latest_due
+        ):
             app.job_queue.run_once(
                 self._metrics.wrap("deposit_digest", self._flush_deposit_digest),
                 name="deposit_digest_recovery",
@@ -86,21 +78,25 @@ class JobContext:
 
     async def _flush_deposit_digest(self, context: "BotContext") -> bool:
         async with self._deposit_digest_lock:
+            # A daily job can fire during reconnect while part of the range is still missing.
+            supervisor = context.runtime.module_supervisor
+            await supervisor.wait_until_subscribed()
             scheduled_for = latest_scheduled_for(
                 self._now(),
                 self._config.deposit_digest_time,
             )
-            store = context.bot_storage.scheduled_jobs
-            completed_for = store.completed_for(DEPOSIT_DIGEST_JOB_NAME)
-            if completed_for is not None and completed_for >= scheduled_for:
+            state = context.runtime.chain_state
+            name = DigestGroups.DEPOSITED_SIGNING_KEYS
+            if not await state.digest_due(name, scheduled_for):
                 return True
-
-            through_block = context.bot_storage.block.value
-            notification_count = await context.runtime.module_supervisor.flush_digest(
-                DigestGroups.DEPOSITED_SIGNING_KEYS,
+            through_block = state.processed_block
+            if through_block is None:
+                return False
+            notification_count = await supervisor.flush_digest(
+                name,
                 through_block,
+                scheduled_for,
             )
-            store.mark_completed(DEPOSIT_DIGEST_JOB_NAME, scheduled_for)
             logger.info(
                 "Deposit digest job completed",
                 extra={

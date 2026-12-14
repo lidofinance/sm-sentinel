@@ -4,15 +4,15 @@ from dataclasses import replace
 from pathlib import Path
 from unittest.mock import AsyncMock, MagicMock
 
-from dotenv import load_dotenv
 import pytest
-
+from dotenv import load_dotenv
+from sentinel.app.chain_state import ChainState
+from sentinel.app.chats import Subscriptions
 from sentinel.app.contracts import CommunityContractAddresses, ContractABIs
+from sentinel.app.database import RuntimeIdentity, SentinelDatabase
 from sentinel.chain import SharedChainConnection
-from sentinel.modules.base import BaseModuleAdapter
-from sentinel.app.database import SentinelDatabase
-from sentinel.app.storage import RuntimeIdentity
 from sentinel.module_types import ModuleType
+from sentinel.modules.base import BaseModuleAdapter
 
 # Load local environment variables before tests run.
 env_file = Path(".env")
@@ -24,13 +24,13 @@ if env_file.exists():
 async def database_factory(tmp_path):
     databases = []
 
-    async def create(path=None, identity=None):
+    async def create(path=None, identity=None, bot_id=123):
         database = SentinelDatabase(
             path or tmp_path / "sentinel.sqlite3",
             identity or RuntimeIdentity(1, "0x1234", ModuleType.COMMUNITY),
         )
         databases.append(database)
-        await database.open()
+        await database.open(bot_id)
         return database
 
     yield create
@@ -106,22 +106,15 @@ def module_adapter_factory(fake_contract_addresses):
 
 
 @pytest.fixture
-def chat_migrations_factory():
-    from telegram.ext import ApplicationBuilder
-    from sentinel.app.alertmanager_storage import AlertmanagerOutbox, AlertmanagerPreferences
-    from sentinel.app.application import SentinelApplication
-    from sentinel.app.chat_migration import ChatMigrationService
+async def database(database_factory):
+    return await database_factory()
 
-    def create(database, application=None):
-        if application is None:
-            application = (
-                ApplicationBuilder()
-                .application_class(SentinelApplication)
-                .token("123:TEST")
-                .build()
-            )
-        return ChatMigrationService(
-            application, database, repositories=(AlertmanagerOutbox, AlertmanagerPreferences)
-        )
 
-    return create
+@pytest.fixture
+def subscriptions(database):
+    return Subscriptions(database)
+
+
+@pytest.fixture
+def chain_state(database):
+    return ChainState(database)

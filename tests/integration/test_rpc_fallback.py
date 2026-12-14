@@ -5,16 +5,9 @@ from types import SimpleNamespace
 from unittest.mock import AsyncMock
 from urllib.parse import urlsplit
 
-from web3 import AsyncHTTPProvider, AsyncWeb3
-from web3.exceptions import ContractLogicError
 import pytest
-from web3.types import FilterParams, RPCEndpoint
-from web3.utils.subscriptions import NewHeadsSubscription
-from websockets.asyncio.server import serve
-
 from sentinel.app.contracts import CommunityContractAddresses
 from sentinel.app.health import HealthState
-from sentinel.app.storage import BotStorage
 from sentinel.chain import SharedChainConnection
 from sentinel.config import Config, ExplorerLinks, clear_config, set_config
 from sentinel.module_types import ModuleType
@@ -31,6 +24,11 @@ from sentinel.rpc_provider import (
 )
 from sentinel.services.subscription import ModuleRuntimeSupervisor
 from sentinel.web3_event_log_reader import Web3EventLogReader
+from web3 import AsyncHTTPProvider, AsyncWeb3
+from web3.exceptions import ContractLogicError
+from web3.types import FilterParams, RPCEndpoint
+from web3.utils.subscriptions import NewHeadsSubscription
+from websockets.asyncio.server import serve
 
 from .helpers import start_anvil, start_anvil_node, stop_anvil
 
@@ -71,18 +69,6 @@ class _BlockOnlyAdapter:
 
     def build_event_messages(self):
         return SimpleNamespace(get_notification_plan=None, event_handlers={})
-
-
-class _Storage:
-    def __init__(self):
-        self.bot_data = {"block": 1}
-
-    @property
-    def state(self):
-        return BotStorage(self.bot_data)
-
-    def __call__(self):
-        return self.state
 
 
 class _Sink:
@@ -652,6 +638,7 @@ async def test_provider_reconnects_to_fallback_after_primary_anvil_stops(
 @pytest.mark.asyncio
 async def test_supervisor_replays_blocks_mined_during_primary_outage(
     local_anvil_fork_launcher,
+    chain_state,
 ):
     source, launch_fork = local_anvil_fork_launcher
     source_w3 = AsyncWeb3(AsyncHTTPProvider(source.http_url))
@@ -661,9 +648,7 @@ async def test_supervisor_replays_blocks_mined_during_primary_outage(
     primary = await asyncio.wait_for(launch_fork(1), timeout=30)
     fallback = await asyncio.wait_for(launch_fork(1), timeout=30)
     pool = RpcEndpointPool((primary.ws_url, fallback.ws_url), cooldown_seconds=60)
-    reads_provider = FallbackRequestProvider(pool, role="reads", max_connection_retries=2)
     backfill_provider = FallbackRequestProvider(pool, role="backfill", max_connection_retries=2)
-    reads_w3 = FallbackAsyncWeb3(reads_provider)
     backfill_w3 = FallbackAsyncWeb3(backfill_provider)
     subscription_providers: list[FallbackSubscriptionProvider] = []
 
@@ -678,16 +663,13 @@ async def test_supervisor_replays_blocks_mined_during_primary_outage(
 
     cfg = _config((primary.ws_url, fallback.ws_url))
     set_config(cfg)
-    storage = _Storage()
     health = HealthState()
-    chain = SharedChainConnection(reads_w3)
     supervisor = ModuleRuntimeSupervisor(
         create_subscription_w3,
         config=cfg,
-        chain=chain,
         health=health,
         module_adapter=_BlockOnlyAdapter(_addresses()),
-        storage=storage,
+        state=chain_state,
         emit_notification=_Sink().emit,
         backfill_w3=backfill_w3,
     )
@@ -696,7 +678,7 @@ async def test_supervisor_replays_blocks_mined_during_primary_outage(
 
     try:
         await supervisor.wait_until_subscribed(timeout=10)
-        assert await supervisor.establish_initial_checkpoint() == 0
+        assert chain_state.processed_block == 0
 
         await stop_anvil(primary)
         fallback_w3 = AsyncWeb3(AsyncHTTPProvider(fallback.http_url))
@@ -706,7 +688,7 @@ async def test_supervisor_replays_blocks_mined_during_primary_outage(
         await _wait_until(
             lambda: (
                 supervisor.module_runtime is not original_runtime
-                and storage.state.block.value == 3
+                and chain_state.processed_block == 3
                 and not health.snapshot().catchup_active
             ),
             timeout_seconds=15,
@@ -714,14 +696,13 @@ async def test_supervisor_replays_blocks_mined_during_primary_outage(
 
         assert len(subscription_providers) >= 2
         assert subscription_providers[-1].active_endpoint == pool.endpoints[1]
-        assert storage.state.block.value == 3
+        assert chain_state.processed_block == 3
     finally:
         supervisor.request_shutdown()
         await supervisor.raw_subscription.stop()
         await asyncio.wait_for(supervisor_task, timeout=10)
         await asyncio.gather(
             *(provider.disconnect() for provider in subscription_providers),
-            reads_provider.disconnect(),
             backfill_provider.disconnect(),
             return_exceptions=True,
         )

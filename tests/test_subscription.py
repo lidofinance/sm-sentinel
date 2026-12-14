@@ -1,13 +1,13 @@
 import asyncio
 from dataclasses import replace
-from datetime import UTC, time
+from datetime import UTC, datetime, time
 from types import SimpleNamespace
-from typing import cast
 from unittest.mock import AsyncMock, Mock
 
-from hexbytes import HexBytes
 import pytest
-
+from hexbytes import HexBytes
+from sentinel.app.chain_state import BufferedEvent, ChainState
+from sentinel.app.chats import Subscriptions
 from sentinel.app.health import HealthState
 from sentinel.app.telegram_adapters import (
     TelegramNotificationHandler,
@@ -15,20 +15,8 @@ from sentinel.app.telegram_adapters import (
 )
 from sentinel.chain import SharedChainConnection
 from sentinel.config import Config, ExplorerLinks, clear_config, set_config
-from sentinel.app.storage import BotStorage
-from sentinel.app.storage_migrations import migrate_top_up_allocation_windows
 from sentinel.models import Block, Event, EventHandler, EventNotification
-from sentinel.modules.base import EventSource
-from sentinel.notifications import NotificationPlan
-from sentinel.rpc_provider import (
-    RpcEndpointsUnavailable,
-    RpcFailureKind,
-    RpcFailureSummary,
-    RpcSubscriptionReconnectRequired,
-)
 from sentinel.modules.aggregation import (
-    TOP_UP_ALLOCATION_DISABLED,
-    TOP_UP_ALLOCATION_ENABLED,
     AggregationGroup,
     AggregationGroups,
     AggregationKey,
@@ -37,15 +25,19 @@ from sentinel.modules.aggregation import (
     GlobalEventAggregator,
     NodeOperatorEventAggregator,
     OperatorGroupChangeAggregator,
-    TopUpAllocationAggregator,
 )
-from sentinel.services.aggregation import AggregationCoordinator
-from sentinel.services.digest import Digest, DigestGroups, build_digests
+from sentinel.modules.base import EventSource
+from sentinel.notifications import NotificationPlan
+from sentinel.rpc import REPLAY_EVENT_BATCH, Subscription
+from sentinel.rpc_provider import (
+    RpcEndpointsUnavailable,
+    RpcSubscriptionReconnectRequired,
+)
+from sentinel.services.aggregation import EventProcessor
+from sentinel.services.digest import DigestGroups, digest_by_event
 from sentinel.services.subscription import (
-    ModuleRuntime,
     ModuleRuntimeSupervisor,
 )
-from sentinel.rpc import Subscription
 
 DEPOSIT_EVENT = "DepositedSigningKeysCountChanged"
 TOTAL_SIGNING_KEYS_COUNT_CHANGED = "TotalSigningKeysCountChanged"
@@ -82,19 +74,6 @@ class _FakeModuleAdapter:
 
     def topic_abis(self):
         return ()
-
-
-class _FakeEventMessages:
-    def __init__(self):
-        self.cfg = None
-        self.module_adapter = None
-        self.event_handlers = {}
-
-
-class _FakeEventSideEffects:
-    def __init__(self):
-        self.module_adapter = None
-        self.process_event = AsyncMock()
 
 
 def _make_config() -> Config:
@@ -194,9 +173,14 @@ def _make_distribution_event(
     )
 
 
-def _make_context(block: int) -> SimpleNamespace:
-    bot_storage = BotStorage({"block": block, "user_ids": set(), "no_ids_to_chats": {}})
-    return SimpleNamespace(bot_storage=bot_storage, bot=AsyncMock())
+async def _make_context(state: ChainState, block: int) -> SimpleNamespace:
+    await state.checkpoint(block)
+    return SimpleNamespace(
+        runtime=SimpleNamespace(
+            database=state.database, subscriptions=Subscriptions(state.database), chain_state=state
+        ),
+        bot=AsyncMock(),
+    )
 
 
 def _make_notification_handler(event_messages_return=None) -> TelegramNotificationHandler:
@@ -218,55 +202,13 @@ def _make_raw_subscription() -> Subscription:
     )
 
 
-class _FakeSubscriptionStorage:
-    def __init__(self, bot_data: dict) -> None:
-        self.bot_data = bot_data
-
-    @property
-    def state(self) -> BotStorage:
-        return BotStorage(self.bot_data)
-
-    def __call__(self) -> BotStorage:
-        return self.state
-
-
-async def _wait_for(predicate, *, timeout: float = 1.0, interval: float = 0.01) -> None:
-    deadline = asyncio.get_running_loop().time() + timeout
-    while not predicate():
-        if asyncio.get_running_loop().time() >= deadline:
-            raise AssertionError("Timed out waiting for condition")
-        await asyncio.sleep(interval)
-
-
-class _FakeNotificationSink:
-    def __init__(self) -> None:
-        self.emit = AsyncMock()
-
-
-def _make_event_messages(
-    aggregation_group: AggregationGroup | None = None,
-    *,
-    event_names: frozenset[str] = frozenset({TOTAL_SIGNING_KEYS_COUNT_CHANGED}),
-) -> SimpleNamespace:
-    return SimpleNamespace(
-        event_handlers={
-            event_name: SimpleNamespace(
-                event=event_name,
-                aggregation_group=aggregation_group,
-            )
-            for event_name in event_names
-        }
-    )
-
-
 def _make_processing_harness(
+    chain_state: ChainState,
     *,
     aggregation_group: AggregationGroup | None = None,
     event_names: frozenset[str] = frozenset({TOTAL_SIGNING_KEYS_COUNT_CHANGED}),
-    bot_data: dict | None = None,
 ) -> SimpleNamespace:
-    storage = _FakeSubscriptionStorage(bot_data if bot_data is not None else {})
-    sink = _FakeNotificationSink()
+    sink = SimpleNamespace(emit=AsyncMock())
     aggregators = ()
     if aggregation_group is not None:
         aggregators = (
@@ -275,230 +217,239 @@ def _make_processing_harness(
                 event_names=event_names,
             ),
         )
-    aggregation = AggregationCoordinator(
-        storage=storage,
+    side_effects = SimpleNamespace(process_event=AsyncMock())
+    processor = EventProcessor(
+        state=chain_state,
+        process_event=side_effects.process_event,
         emit_notification=sink.emit,
         aggregators=aggregators,
+        digests={DEPOSIT_EVENT: DigestGroups.DEPOSITED_SIGNING_KEYS},
     )
-    side_effects = _FakeEventSideEffects()
-    digest = Digest(
-        DigestGroups.DEPOSITED_SIGNING_KEYS,
-        DEPOSIT_EVENT,
-        lambda: storage.state.digests,
-        sink.emit,
-    )
-    runtime = ModuleRuntime(
-        module_adapter=cast(
-            object,
-            SimpleNamespace(refresh_staking_module_id=AsyncMock()),
-        ),
-        raw_subscription=cast(Subscription, SimpleNamespace()),
-        storage=storage,
-        event_messages=_make_event_messages(aggregation_group, event_names=event_names),
-        event_side_effects=side_effects,
-        aggregation=aggregation,
-        digests={digest.name: digest},
-    )
-    return SimpleNamespace(
-        storage=storage,
-        sink=sink,
-        side_effects=side_effects,
-        aggregation=aggregation,
-        digest=digest,
-        runtime=runtime,
-    )
+    return SimpleNamespace(sink=sink, side_effects=side_effects, processor=processor)
 
 
-@pytest.mark.asyncio
-async def test_rpc_disconnect_rebuilds_runtime_and_replays_after_persisted_block(
-    monkeypatch, fake_contract_addresses
-):
+@pytest.fixture
+def supervisor(chain_state, monkeypatch, fake_contract_addresses):
     from sentinel.app.module_adapter import build_module_adapter_from_addresses
 
+    def connection():
+        w3 = _FakeRawW3()
+        w3.eth = _FakeEth()
+        w3.eth.get_block_number = AsyncMock(return_value=130)
+        w3.provider = SimpleNamespace(
+            is_connected=AsyncMock(return_value=True), disconnect=AsyncMock()
+        )
+        w3.subscription_manager = SimpleNamespace(
+            subscribe=AsyncMock(),
+            handle_subscriptions=AsyncMock(side_effect=asyncio.Event().wait),
+            unsubscribe_all=AsyncMock(),
+        )
+        return w3
+
     cfg = _make_config()
-    w3 = _FakeW3()
-    replacement_w3 = _FakeW3()
-    subscription_w3_factory = Mock(side_effect=[w3, replacement_w3])
     set_config(cfg)
     try:
-        chain = SharedChainConnection(w3)
-        module_adapter = build_module_adapter_from_addresses(
-            fake_contract_addresses(), w3, cfg.module_ui_url, chain
-        )
-        application = SimpleNamespace(
-            bot_data={"block": 123},
-            update_queue=SimpleNamespace(put=AsyncMock()),
-        )
-        supervisor = ModuleRuntimeSupervisor(
-            subscription_w3_factory,
-            config=cfg,
-            chain=chain,
-            health=HealthState(),
-            module_adapter=module_adapter,
-            storage=lambda: BotStorage(application.bot_data),
-            emit_notification=TelegramNotificationSink(application).emit,
-        )
-        original_runtime = supervisor.module_runtime
-        original_runtime.raw_subscription.subscribe = AsyncMock(
-            side_effect=RpcSubscriptionReconnectRequired.listener_stopped()
-        )
-        original_runtime.raw_subscription.abort = AsyncMock()
-
-        restarted = await supervisor._subscribe_until_restarted_or_stopped()
-
-        assert restarted is True
-        assert supervisor.module_runtime is not original_runtime
-        assert supervisor._pending_replay_start_block == 124
-        assert supervisor._health.snapshot().catchup_active is True
-        original_runtime.raw_subscription.abort.assert_awaited_once()
-        assert supervisor.raw_subscription._w3 is replacement_w3  # noqa: SLF001
-        assert subscription_w3_factory.call_count == 2
-
-        supervisor.raw_subscription.get_block_number = AsyncMock(return_value=130)
-        supervisor.raw_subscription.replay_blocks = AsyncMock()
-        await supervisor._replay_pending_blocks_after_restart()
-
-        supervisor.raw_subscription.replay_blocks.assert_awaited_once_with(
-            124,
-            end_block=130,
-            suppress_live_events_until=130,
-        )
-        assert supervisor._pending_replay_start_block is None
-        assert supervisor._health.snapshot().catchup_active is False
-
-        supervisor.raw_subscription.wait_until_subscribed = AsyncMock()
-        await supervisor.wait_until_subscribed()
-        supervisor.raw_subscription.wait_until_subscribed.assert_awaited_once_with(timeout=None)
-
-        supervisor._pending_replay_start_block = 131
-        supervisor._health.mark_catchup_started()
-        supervisor.raw_subscription.get_block_number = AsyncMock(return_value=140)
-        supervisor.raw_subscription.replay_blocks = AsyncMock(
-            side_effect=RpcEndpointsUnavailable("backfill connection lost")
-        )
-
-        with pytest.raises(RpcEndpointsUnavailable):
-            await supervisor._replay_pending_blocks_after_restart()
-
-        assert supervisor._pending_replay_start_block == 131
-        assert supervisor._health.snapshot().catchup_active is True
-
         monkeypatch.setattr("sentinel.services.subscription.RPC_RECOVERY_RETRY_SECONDS", 0)
-        head_error = RpcSubscriptionReconnectRequired(
-            "eth_blockNumber",
-            RpcFailureSummary(
-                endpoint_index=0,
-                endpoint_label="rpc-1 (primary.invalid)",
-                kind=RpcFailureKind.RPC_REJECTED,
-                rpc_code=-32000,
-            ),
-        )
-        supervisor.raw_subscription.get_block_number = AsyncMock(side_effect=[head_error, 130])
-        supervisor.raw_subscription.replay_blocks = AsyncMock()
-
-        await supervisor.catch_up_from(124)
-
-        assert supervisor.raw_subscription.get_block_number.await_count == 2
-        supervisor.raw_subscription.replay_blocks.assert_awaited_once_with(
-            124,
-            end_block=130,
-            suppress_live_events_until=130,
-        )
-
-        replay_attempt = 0
-
-        async def replay_with_transient_rpc_failure(*args, **kwargs):
-            nonlocal replay_attempt
-            replay_attempt += 1
-            if replay_attempt == 1:
-                application.bot_data["block"] = 125
-                raise RpcEndpointsUnavailable("provider-specific error")
-
-        supervisor.raw_subscription.get_block_number = AsyncMock(return_value=130)
-        supervisor.raw_subscription.replay_blocks = AsyncMock(
-            side_effect=replay_with_transient_rpc_failure
-        )
-
-        await supervisor.catch_up_from(124)
-
-        replay_calls = supervisor.raw_subscription.replay_blocks.await_args_list
-        assert replay_calls[0].args == (124,)
-        assert replay_calls[1].args == (126,)
-    finally:
-        clear_config()
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize("head_fails", [False, True])
-async def test_catch_up_leaves_replaced_runtime_to_reconnect_replay(
-    monkeypatch, head_fails, fake_contract_addresses
-):
-    from sentinel.app.module_adapter import build_module_adapter_from_addresses
-
-    cfg = _make_config()
-    w3 = _FakeW3()
-    set_config(cfg)
-    try:
+        w3 = _FakeW3()
         chain = SharedChainConnection(w3)
-        application = SimpleNamespace(
-            bot_data={"block": 123},
-            update_queue=SimpleNamespace(put=AsyncMock()),
-        )
-        supervisor = ModuleRuntimeSupervisor(
-            Mock(side_effect=[w3, _FakeW3()]),
+        yield ModuleRuntimeSupervisor(
+            connection,
             config=cfg,
-            chain=chain,
             health=HealthState(),
             module_adapter=build_module_adapter_from_addresses(
                 fake_contract_addresses(), w3, cfg.module_ui_url, chain
             ),
-            storage=lambda: BotStorage(application.bot_data),
-            emit_notification=TelegramNotificationSink(application).emit,
+            state=chain_state,
+            emit_notification=AsyncMock(),
         )
-        monkeypatch.setattr("sentinel.services.subscription.RPC_RECOVERY_RETRY_SECONDS", 0)
-        replay_blocks = AsyncMock()
-        monkeypatch.setattr(Subscription, "replay_blocks", replay_blocks)
-        original_subscription = supervisor.raw_subscription
-        original_subscription.abort = AsyncMock()
-        listener_error = RpcSubscriptionReconnectRequired.listener_stopped()
-
-        async def head_while_listener_fails() -> int:
-            # The live listener fails while startup catch-up waits for the chain head.
-            await supervisor._restart_after_rpc_disconnect(listener_error)
-            if head_fails:
-                raise listener_error
-            return 130
-
-        original_subscription.get_block_number = AsyncMock(side_effect=head_while_listener_fails)
-
-        await supervisor.catch_up_from(124)
-
-        assert supervisor.raw_subscription is not original_subscription
-        assert supervisor._pending_replay_start_block == 124
-        original_subscription.get_block_number.assert_awaited_once()
-        replay_blocks.assert_not_awaited()
     finally:
         clear_config()
 
 
+@pytest.mark.parametrize("checkpoint", [None, 0, 123])
+async def test_disconnect_before_subscription_resumes_correct_range(
+    supervisor, chain_state, monkeypatch, checkpoint
+):
+    if checkpoint is not None:
+        await chain_state.checkpoint(checkpoint)
+    original = supervisor.raw_subscription
+    original._w3.subscription_manager.subscribe.side_effect = (
+        RpcSubscriptionReconnectRequired.listener_stopped()
+    )
+    replay = AsyncMock()
+    monkeypatch.setattr(Subscription, "replay_blocks", replay)
+    task = asyncio.create_task(supervisor.subscribe())
+    try:
+        await supervisor.wait_until_subscribed(timeout=2)
+        assert supervisor.raw_subscription is not original
+        original._w3.provider.disconnect.assert_awaited_once()
+        original._w3.subscription_manager.unsubscribe_all.assert_not_awaited()
+        if checkpoint is None:
+            replay.assert_not_awaited()
+            assert chain_state.processed_block == 129
+        else:
+            replay.assert_awaited_once_with(
+                checkpoint + 1, end_block=130, suppress_live_events_until=130
+            )
+        assert not supervisor._health.snapshot().catchup_active
+    finally:
+        supervisor.request_shutdown()
+        await task
+
+
+@pytest.mark.parametrize("failure", ["listener", "head", "replay"])
+async def test_interrupted_startup_finishes_only_after_replacement_replays_from_disk(
+    supervisor, chain_state, monkeypatch, failure
+):
+    await chain_state.checkpoint(123)
+    first = supervisor.raw_subscription
+    fetching = asyncio.Event()
+    replaying = asyncio.Event()
+    finish = asyncio.Event()
+
+    async def lost_listener():
+        await fetching.wait()
+        raise RpcSubscriptionReconnectRequired.listener_stopped()
+
+    async def get_head():
+        # A live head arriving here cannot acknowledge any part of the missing history.
+        await first._emit_subscription_block(Block(139))
+        assert chain_state.processed_block == 123
+        if failure == "listener":
+            fetching.set()
+            await asyncio.Event().wait()
+        if failure == "head":
+            raise RpcEndpointsUnavailable("cannot get head")
+        return 140
+
+    async def replay(start, *, end_block, suppress_live_events_until):
+        if supervisor.raw_subscription is first:
+            # Simulate a commit whose acknowledgement was interrupted.
+            await ChainState(chain_state.database).checkpoint(125)
+            raise RpcEndpointsUnavailable("backfill connection lost")
+        assert start == (126 if failure == "replay" else 124)
+        assert end_block == suppress_live_events_until == 130
+        replaying.set()
+        await finish.wait()
+        await chain_state.checkpoint(130)
+
+    first._w3.subscription_manager.handle_subscriptions.side_effect = lost_listener
+    first.get_block_number = get_head
+    monkeypatch.setattr(Subscription, "replay_blocks", AsyncMock(side_effect=replay))
+    task = asyncio.create_task(supervisor.subscribe())
+    ready = asyncio.create_task(supervisor.wait_until_subscribed())
+    try:
+        async with asyncio.timeout(2):
+            await replaying.wait()
+            assert not ready.done()
+            assert supervisor._health.snapshot().catchup_active
+            finish.set()
+            await ready
+        assert chain_state.processed_block == 130
+        assert not supervisor._health.snapshot().catchup_active
+    finally:
+        ready.cancel()
+        supervisor.request_shutdown()
+        await task
+
+
+@pytest.mark.parametrize("shutdown", [False, True])
+async def test_daily_digest_waits_for_backfill_or_shutdown(supervisor, chain_state, shutdown):
+    from sentinel.jobs import SCHEDULED_DIGESTS, JobContext
+
+    await chain_state.checkpoint(123)
+    await chain_state.complete_digest([], datetime(2026, 8, 7, 9, tzinfo=UTC))
+    due = datetime(2026, 8, 8, 9, tzinfo=UTC)
+    jobs = JobContext(config=supervisor.cfg, digest_names=SCHEDULED_DIGESTS, now=lambda: due)
+    context = SimpleNamespace(
+        runtime=SimpleNamespace(module_supervisor=supervisor, chain_state=chain_state)
+    )
+    name = DigestGroups.DEPOSITED_SIGNING_KEYS
+    raw = supervisor.raw_subscription
+    replaying = asyncio.Event()
+    finish = asyncio.Event()
+
+    async def replay(*args, **kwargs):
+        replaying.set()
+        await finish.wait()
+        await chain_state.checkpoint(130)
+
+    raw.replay_blocks = replay
+    flush = AsyncMock(wraps=supervisor.flush_digest)
+    supervisor.flush_digest = flush
+    task = asyncio.create_task(supervisor.subscribe())
+    try:
+        async with asyncio.timeout(2):
+            await replaying.wait()
+            job = asyncio.create_task(jobs._flush_deposit_digest(context))
+            await asyncio.sleep(0)
+            assert not job.done()
+            if shutdown:
+                supervisor.request_shutdown()
+                with pytest.raises(asyncio.CancelledError):
+                    await job
+                flush.assert_not_awaited()
+                assert await chain_state.digest_due(name, due)
+            else:
+                finish.set()
+                assert await job
+                flush.assert_awaited_once_with(name, 130, due)
+                assert not await chain_state.digest_due(name, due)
+    finally:
+        supervisor.request_shutdown()
+        await task
+
+
+async def test_live_logs_during_head_read_are_reconciled_with_replay(supervisor, chain_state):
+    await chain_state.checkpoint(123)
+    raw = supervisor.raw_subscription
+    consumer = SimpleNamespace(handle_events=AsyncMock())
+    raw.add_event_consumer(consumer)
+    replayed, live = _make_event(130), _make_event(131)
+
+    async def head():
+        await raw._emit_subscription_event(replayed)
+        await raw._emit_subscription_event(live)
+        await raw._emit_subscription_block(Block(131))
+        assert chain_state.processed_block == 123
+        return 130
+
+    raw.get_block_number = head
+    raw._event_log_reader = SimpleNamespace(
+        connected_w3=AsyncMock(return_value=object()),
+        fetch_events=AsyncMock(return_value=[replayed]),
+    )
+    task = asyncio.create_task(supervisor.subscribe())
+    try:
+        await supervisor.wait_until_subscribed(timeout=2)
+        assert [call.args[0] for call in consumer.handle_events.await_args_list] == [
+            [replayed],
+            [live],
+        ]
+        assert chain_state.processed_block == 131
+    finally:
+        supervisor.request_shutdown()
+        await task
+
+
 @pytest.mark.asyncio
-async def test_module_runtime_dispatches_side_effects_before_notification_sink():
-    harness = _make_processing_harness(aggregation_group=None, event_names=frozenset())
+async def test_module_runtime_dispatches_side_effects_before_notification_sink(chain_state):
+    harness = _make_processing_harness(chain_state, aggregation_group=None, event_names=frozenset())
     calls = []
     harness.side_effects.process_event.side_effect = lambda event: calls.append("side_effects")
     harness.sink.emit.side_effect = lambda event: calls.append("notification")
 
-    await harness.runtime.handle_event(_make_event(block=1))
+    await harness.processor.handle_events([_make_event(block=1)])
 
     assert calls == ["side_effects", "notification"]
 
 
 @pytest.mark.asyncio
-async def test_module_runtime_queues_non_aggregated_event_notification():
-    harness = _make_processing_harness(aggregation_group=None, event_names=frozenset())
+async def test_module_runtime_queues_non_aggregated_event_notification(chain_state):
+    harness = _make_processing_harness(chain_state, aggregation_group=None, event_names=frozenset())
     event = _make_event(block=1)
 
-    await harness.runtime.handle_event(event)
+    await harness.processor.handle_events([event])
 
     harness.sink.emit.assert_awaited_once()
     emitted = harness.sink.emit.await_args.args[0]
@@ -507,17 +458,19 @@ async def test_module_runtime_queues_non_aggregated_event_notification():
 
 
 @pytest.mark.asyncio
-async def test_module_runtime_buffers_deposit_until_digest_flush(caplog):
+async def test_module_runtime_buffers_deposit_until_digest_flush(chain_state, caplog):
     event = _make_signing_keys_event(
         event_name=DEPOSIT_EVENT,
         count=1,
         block=123,
         log_index=1,
     )
-    harness = _make_processing_harness(aggregation_group=None)
+    harness = _make_processing_harness(chain_state, aggregation_group=None)
     with caplog.at_level("INFO"):
-        await harness.runtime.handle_event(event)
-        notification_count = await harness.digest.flush_through(event.block)
+        await harness.processor.handle_events([event])
+        notification_count = await harness.processor.flush_digest(
+            DigestGroups.DEPOSITED_SIGNING_KEYS, event.block
+        )
 
     processed = next(
         record for record in caplog.records if record.getMessage() == "Event processed"
@@ -533,21 +486,21 @@ async def test_module_runtime_buffers_deposit_until_digest_flush(caplog):
 async def test_subscription_catchup_suppresses_duplicate_live_events_only():
     try:
         subscription = _make_raw_subscription()
-        consumer = SimpleNamespace(handle_event=AsyncMock())
+        consumer = SimpleNamespace(handle_events=AsyncMock())
         subscription.add_event_consumer(consumer)
 
         subscription._ignore_subscription_events_until_block = 100
 
         await subscription._emit_subscription_event(_make_event(block=99))
-        consumer.handle_event.assert_not_awaited()
+        consumer.handle_events.assert_not_awaited()
 
-        await subscription._emit_event(_make_event(block=99))
-        consumer.handle_event.assert_awaited_once()
+        await subscription._emit_events([_make_event(block=99)])
+        consumer.handle_events.assert_awaited_once()
 
         subscription._ignore_subscription_events_until_block = 98
         await subscription._emit_subscription_event(_make_event(block=100))
 
-        assert consumer.handle_event.await_count == 2
+        assert consumer.handle_events.await_count == 2
     finally:
         clear_config()
 
@@ -558,7 +511,9 @@ async def test_replay_blocks_flushes_buffered_live_events_after_replayed_events(
         subscription = _make_raw_subscription()
         calls: list[tuple[str, int]] = []
         event_consumer = SimpleNamespace(
-            handle_event=AsyncMock(side_effect=lambda event: calls.append(("event", event.block)))
+            handle_events=AsyncMock(
+                side_effect=lambda events: calls.extend(("event", event.block) for event in events)
+            )
         )
         block_consumer = SimpleNamespace(
             handle_block=AsyncMock(side_effect=lambda block: calls.append(("block", block.number)))
@@ -595,7 +550,9 @@ async def test_replay_blocks_flushes_live_items_in_block_order():
         subscription = _make_raw_subscription()
         calls: list[tuple[str, int]] = []
         event_consumer = SimpleNamespace(
-            handle_event=AsyncMock(side_effect=lambda event: calls.append(("event", event.block)))
+            handle_events=AsyncMock(
+                side_effect=lambda events: calls.extend(("event", event.block) for event in events)
+            )
         )
         block_consumer = SimpleNamespace(
             handle_block=AsyncMock(side_effect=lambda block: calls.append(("block", block.number)))
@@ -645,8 +602,10 @@ async def test_replay_blocks_drains_event_received_during_buffer_flush():
 
         subscription.add_event_consumer(
             SimpleNamespace(
-                handle_event=AsyncMock(
-                    side_effect=lambda event: calls.append(("event", event.block))
+                handle_events=AsyncMock(
+                    side_effect=lambda events: calls.extend(
+                        ("event", event.block) for event in events
+                    )
                 )
             )
         )
@@ -677,7 +636,7 @@ async def test_replay_blocks_drains_event_received_during_buffer_flush():
 async def test_replay_blocks_keeps_suppressing_delayed_live_duplicates():
     try:
         subscription = _make_raw_subscription()
-        consumer = SimpleNamespace(handle_event=AsyncMock())
+        consumer = SimpleNamespace(handle_events=AsyncMock())
         subscription.add_event_consumer(consumer)
 
         class FakeEventLogReader:
@@ -695,8 +654,8 @@ async def test_replay_blocks_keeps_suppressing_delayed_live_duplicates():
         await subscription._emit_subscription_event(_make_event(block=100))
         await subscription._emit_subscription_event(_make_event(block=101))
 
-        consumer.handle_event.assert_awaited_once()
-        assert consumer.handle_event.await_args.args[0].block == 101
+        consumer.handle_events.assert_awaited_once()
+        assert consumer.handle_events.await_args.args[0][0].block == 101
     finally:
         clear_config()
 
@@ -705,7 +664,7 @@ async def test_replay_blocks_keeps_suppressing_delayed_live_duplicates():
 async def test_replay_blocks_discards_buffered_live_events_when_replay_fails():
     try:
         subscription = _make_raw_subscription()
-        consumer = SimpleNamespace(handle_event=AsyncMock())
+        consumer = SimpleNamespace(handle_events=AsyncMock())
         subscription.add_event_consumer(consumer)
         live_event = _make_event(block=101)
 
@@ -725,7 +684,7 @@ async def test_replay_blocks_discards_buffered_live_events_when_replay_fails():
         with pytest.raises(RuntimeError, match="replay interrupted"):
             await subscription.replay_blocks(100, 100, suppress_live_events_until=100)
 
-        consumer.handle_event.assert_not_awaited()
+        consumer.handle_events.assert_not_awaited()
     finally:
         clear_config()
 
@@ -734,8 +693,8 @@ async def test_replay_blocks_discards_buffered_live_events_when_replay_fails():
 async def test_subscription_fans_out_events_and_blocks_to_all_consumers():
     try:
         subscription = _make_raw_subscription()
-        event_consumer_1 = SimpleNamespace(handle_event=AsyncMock())
-        event_consumer_2 = SimpleNamespace(handle_event=AsyncMock())
+        event_consumer_1 = SimpleNamespace(handle_events=AsyncMock())
+        event_consumer_2 = SimpleNamespace(handle_events=AsyncMock())
         block_consumer_1 = SimpleNamespace(handle_block=AsyncMock())
         block_consumer_2 = SimpleNamespace(handle_block=AsyncMock())
         subscription.add_event_consumer(event_consumer_1)
@@ -745,11 +704,11 @@ async def test_subscription_fans_out_events_and_blocks_to_all_consumers():
         event = _make_event(block=123)
         block = Block(number=123)
 
-        await subscription._emit_event(event)
+        await subscription._emit_events([event])
         await subscription._emit_block(block)
 
-        event_consumer_1.handle_event.assert_awaited_once_with(event)
-        event_consumer_2.handle_event.assert_awaited_once_with(event)
+        event_consumer_1.handle_events.assert_awaited_once_with([event])
+        event_consumer_2.handle_events.assert_awaited_once_with([event])
         block_consumer_1.handle_block.assert_awaited_once_with(block)
         block_consumer_2.handle_block.assert_awaited_once_with(block)
     finally:
@@ -778,7 +737,7 @@ async def test_live_log_removed_by_reorg_is_not_processed_as_new_event(monkeypat
         event = _make_event(block=100)
         decode_event = Mock(return_value=event)
         monkeypatch.setattr("sentinel.rpc.decode_event", decode_event)
-        event_consumer = SimpleNamespace(handle_event=AsyncMock())
+        event_consumer = SimpleNamespace(handle_events=AsyncMock())
         subscription.add_event_consumer(event_consumer)
         log = {"topics": ["0xtopic"], "blockNumber": "0x64", "removed": False}
 
@@ -787,11 +746,11 @@ async def test_live_log_removed_by_reorg_is_not_processed_as_new_event(monkeypat
         )
 
         decode_event.assert_not_called()
-        event_consumer.handle_event.assert_not_awaited()
+        event_consumer.handle_events.assert_not_awaited()
 
         await subscription._handle_event_log_subscription(SimpleNamespace(result=log))
 
-        event_consumer.handle_event.assert_awaited_once_with(event)
+        event_consumer.handle_events.assert_awaited_once_with([event])
     finally:
         clear_config()
 
@@ -818,19 +777,19 @@ def test_subscription_handlers_are_explicitly_sequential():
 async def test_subscription_add_remove_consumers_updates_fanout_registry():
     try:
         subscription = _make_raw_subscription()
-        consumer = SimpleNamespace(handle_event=AsyncMock())
+        consumer = SimpleNamespace(handle_events=AsyncMock())
 
         subscription.add_event_consumer(consumer)
         subscription.add_event_consumer(consumer)
-        await subscription._emit_event(_make_event(block=1))
+        await subscription._emit_events([_make_event(block=1)])
 
-        consumer.handle_event.assert_awaited_once()
+        consumer.handle_events.assert_awaited_once()
 
         subscription.remove_event_consumer(consumer)
         subscription.remove_event_consumer(consumer)
-        await subscription._emit_event(_make_event(block=2))
+        await subscription._emit_events([_make_event(block=2)])
 
-        consumer.handle_event.assert_awaited_once()
+        consumer.handle_events.assert_awaited_once()
     finally:
         clear_config()
 
@@ -839,17 +798,17 @@ async def test_subscription_add_remove_consumers_updates_fanout_registry():
 async def test_subscription_shutdown_suppresses_event_and_block_delivery():
     try:
         subscription = _make_raw_subscription()
-        event_consumer = SimpleNamespace(handle_event=AsyncMock())
+        event_consumer = SimpleNamespace(handle_events=AsyncMock())
         block_consumer = SimpleNamespace(handle_block=AsyncMock())
         subscription.add_event_consumer(event_consumer)
         subscription.add_block_consumer(block_consumer)
 
         subscription.request_shutdown()
         await subscription._emit_subscription_event(_make_event(block=1))
-        await subscription._emit_event(_make_event(block=2))
+        await subscription._emit_events([_make_event(block=2)])
         await subscription._emit_block(Block(number=2))
 
-        event_consumer.handle_event.assert_not_awaited()
+        event_consumer.handle_events.assert_not_awaited()
         block_consumer.handle_block.assert_not_awaited()
     finally:
         clear_config()
@@ -894,11 +853,11 @@ async def test_subscription_stop_finishes_when_disconnect_times_out(monkeypatch)
 
 
 async def test_secret_rotation_finishes_with_unresponsive_subscription(
-    monkeypatch, tmp_path, fake_contract_addresses
+    chain_state, monkeypatch, tmp_path, fake_contract_addresses
 ):
     from sentinel.app.module_adapter import build_module_adapter_from_addresses
     from sentinel.app.secrets import SecretBundle
-    from sentinel.jobs import JobContext, SCHEDULED_DIGESTS
+    from sentinel.jobs import SCHEDULED_DIGESTS, JobContext
 
     cfg = _make_config()
     w3 = _FakeRawW3()
@@ -915,16 +874,14 @@ async def test_secret_rotation_finishes_with_unresponsive_subscription(
         monkeypatch.setattr("sentinel.rpc.SUBSCRIPTION_STOP_TIMEOUT_SECONDS", 0)
         health = HealthState()
         chain = SharedChainConnection(w3)
-        storage = BotStorage({})
         supervisor = ModuleRuntimeSupervisor(
             lambda: w3,
             config=cfg,
-            chain=chain,
             health=health,
             module_adapter=build_module_adapter_from_addresses(
                 fake_contract_addresses(), w3, cfg.module_ui_url, chain
             ),
-            storage=lambda: storage,
+            state=chain_state,
             emit_notification=AsyncMock(),
         )
         secrets = tmp_path / "secrets.env"
@@ -933,6 +890,7 @@ async def test_secret_rotation_finishes_with_unresponsive_subscription(
             config=cfg, digest_names=SCHEDULED_DIGESTS, secret_bundle=SecretBundle(secrets, 1)
         )
         context = SimpleNamespace(job=None, runtime=SimpleNamespace(module_supervisor=supervisor))
+        supervisor.raw_subscription.get_block_number = AsyncMock(return_value=123)
         subscription_task = asyncio.create_task(supervisor.subscribe())
         try:
             async with asyncio.timeout(1):
@@ -991,7 +949,7 @@ async def test_subscription_abort_does_not_unsubscribe_stale_ids():
 
 
 @pytest.mark.asyncio
-async def test_total_signing_key_count_events_are_aggregated_once_per_block():
+async def test_total_signing_key_count_events_are_aggregated_once_per_block(chain_state):
     block_events = [
         _make_signing_keys_event(count=1, log_index=1),
         _make_signing_keys_event(count=3, tx="0xfeedbeef", log_index=3),
@@ -1002,12 +960,13 @@ async def test_total_signing_key_count_events_are_aggregated_once_per_block():
         ),
     ]
     harness = _make_processing_harness(
+        chain_state,
         aggregation_group=AggregationGroups.TOTAL_SIGNING_KEY_COUNTS,
     )
 
     for event in block_events:
-        await harness.runtime.handle_event(event)
-    await harness.runtime.handle_block(Block(number=123))
+        await harness.processor.handle_events([event])
+    await harness.processor.handle_block(Block(number=123))
 
     prepared = [call.args[0] for call in harness.sink.emit.await_args_list]
     assert len(prepared) == 2
@@ -1025,15 +984,16 @@ async def test_total_signing_key_count_events_are_aggregated_once_per_block():
         "nodeOperatorId": 2,
         "totalKeysCount": 4,
     }
-    assert harness.storage.state.block.value == 123
+    assert chain_state.processed_block == 123
 
 
 @pytest.mark.asyncio
-async def test_distribution_report_events_are_aggregated_in_one_block_window():
-    storage = _FakeSubscriptionStorage({})
-    sink = _FakeNotificationSink()
-    aggregation = AggregationCoordinator(
-        storage=storage,
+async def test_distribution_report_events_are_aggregated_in_one_block_window(chain_state):
+    sink = SimpleNamespace(emit=AsyncMock())
+    aggregation = EventProcessor(
+        state=chain_state,
+        process_event=AsyncMock(),
+        digests={},
         emit_notification=sink.emit,
         aggregators=(DistributionReportAggregator(),),
     )
@@ -1051,19 +1011,19 @@ async def test_distribution_report_events_are_aggregated_in_one_block_window():
         ),
     )
     for event in reversed(first_report):
-        await aggregation.handle_event(event)
+        await aggregation.handle_events([event])
 
-    assert aggregation.pending_window_count == 1
-    (window,) = storage.state.aggregation_windows.pending()
+    assert chain_state.pending_windows == 1
+    ((window, _),) = await chain_state.ready_windows(123)
     assert window.aggregation_key == AggregationKey.global_key()
     sink.emit.assert_not_awaited()
 
-    await aggregation.handle_block(123)
+    await aggregation.handle_block(Block(123))
 
     notification = sink.emit.await_args.args[0]
     assert notification.source_events == first_report
     assert notification.event == "DistributionLogUpdated"
-    assert aggregation.pending_window_count == 0
+    assert chain_state.pending_windows == 0
 
 
 def test_distribution_report_aggregator_warns_about_incomplete_pair(caplog):
@@ -1103,7 +1063,7 @@ def test_distribution_report_aggregator_warns_about_cross_transaction_pair(caplo
 
 
 @pytest.mark.asyncio
-async def test_deposit_digest_flushes_completed_events_and_keeps_newer_events():
+async def test_deposit_digest_flushes_completed_events_and_keeps_newer_events(chain_state):
     first_event = _make_signing_keys_event(
         event_name=DEPOSIT_EVENT,
         count=1,
@@ -1132,11 +1092,13 @@ async def test_deposit_digest_flushes_completed_events_and_keeps_newer_events():
         tx="0xfacefeed",
         log_index=4,
     )
-    harness = _make_processing_harness(aggregation_group=None)
+    harness = _make_processing_harness(chain_state, aggregation_group=None)
 
     for event in (first_event, other_operator_event, last_ready_event, newer_event):
-        await harness.runtime.handle_event(event)
-    notification_count = await harness.digest.flush_through(last_ready_event.block)
+        await harness.processor.handle_events([event])
+    notification_count = await harness.processor.flush_digest(
+        DigestGroups.DEPOSITED_SIGNING_KEYS, last_ready_event.block
+    )
 
     assert notification_count == 1
     prepared = [call.args[0] for call in harness.sink.emit.await_args_list]
@@ -1148,31 +1110,29 @@ async def test_deposit_digest_flushes_completed_events_and_keeps_newer_events():
         other_operator_event,
         last_ready_event,
     )
-    assert harness.storage.state.digests.events(DigestGroups.DEPOSITED_SIGNING_KEYS) == (
-        newer_event,
-    )
+    assert (await chain_state.digest(DigestGroups.DEPOSITED_SIGNING_KEYS, 999))[0] == (newer_event,)
 
 
 @pytest.mark.asyncio
-async def test_deposit_digest_keeps_events_when_emit_fails():
+async def test_deposit_digest_keeps_events_when_emit_fails(chain_state):
     event = _make_signing_keys_event(
         event_name=DEPOSIT_EVENT,
         count=1,
         block=123,
         log_index=1,
     )
-    harness = _make_processing_harness(aggregation_group=None)
-    await harness.runtime.handle_event(event)
+    harness = _make_processing_harness(chain_state, aggregation_group=None)
+    await harness.processor.handle_events([event])
     harness.sink.emit.side_effect = RuntimeError("queue unavailable")
 
     with pytest.raises(RuntimeError, match="queue unavailable"):
-        await harness.digest.flush_through(event.block)
+        await harness.processor.flush_digest(DigestGroups.DEPOSITED_SIGNING_KEYS, event.block)
 
-    assert harness.storage.state.digests.events(DigestGroups.DEPOSITED_SIGNING_KEYS) == (event,)
+    assert (await chain_state.digest(DigestGroups.DEPOSITED_SIGNING_KEYS, 999))[0] == (event,)
 
 
 @pytest.mark.asyncio
-async def test_deposit_digest_does_not_discard_event_added_during_emit():
+async def test_deposit_digest_does_not_discard_event_added_during_emit(chain_state):
     ready_event = _make_signing_keys_event(
         event_name=DEPOSIT_EVENT,
         count=1,
@@ -1186,29 +1146,22 @@ async def test_deposit_digest_does_not_discard_event_added_during_emit():
         tx="0xfeedbeef",
         log_index=2,
     )
-    harness = _make_processing_harness(aggregation_group=None)
-    replacement_digest = Digest(
-        DigestGroups.DEPOSITED_SIGNING_KEYS,
-        DEPOSIT_EVENT,
-        lambda: harness.storage.state.digests,
-        harness.sink.emit,
-    )
+    harness = _make_processing_harness(chain_state, aggregation_group=None)
+    replacement = _make_processing_harness(chain_state).processor
 
     async def append_from_replacement_runtime(_notification: EventNotification) -> None:
-        await replacement_digest.handle_event(newer_event)
+        await replacement.handle_events([newer_event])
 
-    await harness.digest.handle_event(ready_event)
+    await harness.processor.handle_events([ready_event])
     harness.sink.emit.side_effect = append_from_replacement_runtime
 
-    await harness.digest.flush_through(ready_event.block)
+    await harness.processor.flush_digest(DigestGroups.DEPOSITED_SIGNING_KEYS, ready_event.block)
 
-    assert harness.storage.state.digests.events(DigestGroups.DEPOSITED_SIGNING_KEYS) == (
-        newer_event,
-    )
+    assert (await chain_state.digest(DigestGroups.DEPOSITED_SIGNING_KEYS, 999))[0] == (newer_event,)
 
 
 @pytest.mark.asyncio
-async def test_named_digests_keep_and_flush_events_independently():
+async def test_named_digests_keep_and_flush_events_independently(chain_state):
     other_digest_name = "operator_updates"
     deposit_event = _make_signing_keys_event(
         event_name=DEPOSIT_EVENT,
@@ -1223,25 +1176,17 @@ async def test_named_digests_keep_and_flush_events_independently():
         tx="0xfeedbeef",
         log_index=2,
     )
-    harness = _make_processing_harness(aggregation_group=None)
-    other_digest = Digest(
-        other_digest_name,
-        TOTAL_SIGNING_KEYS_COUNT_CHANGED,
-        lambda: harness.storage.state.digests,
-        harness.sink.emit,
-    )
-    harness.runtime.digests[other_digest.name] = other_digest
+    harness = _make_processing_harness(chain_state, aggregation_group=None)
+    harness.processor.digests[TOTAL_SIGNING_KEYS_COUNT_CHANGED] = other_digest_name
+    await harness.processor.handle_events([deposit_event])
+    await harness.processor.handle_events([other_event])
+    await harness.processor.flush_digest(DigestGroups.DEPOSITED_SIGNING_KEYS, other_event.block)
 
-    await harness.runtime.handle_event(deposit_event)
-    await harness.runtime.handle_event(other_event)
-    await harness.digest.flush_through(other_event.block)
-
-    assert harness.storage.state.digests.events(DigestGroups.DEPOSITED_SIGNING_KEYS) == ()
-    assert harness.storage.state.digests.events(other_digest_name) == (other_event,)
+    assert (await chain_state.digest(DigestGroups.DEPOSITED_SIGNING_KEYS, 999))[0] == ()
+    assert (await chain_state.digest(other_digest_name, 999))[0] == (other_event,)
 
 
 def test_build_digests_rejects_multiple_event_types_for_one_digest():
-    bot_data: dict = {}
     event_handlers = {
         event_name: SimpleNamespace(
             event=event_name,
@@ -1251,11 +1196,7 @@ def test_build_digests_rejects_multiple_event_types_for_one_digest():
     }
 
     with pytest.raises(RuntimeError, match="assigned to multiple events"):
-        build_digests(
-            event_handlers,
-            lambda: BotStorage(bot_data).digests,
-            AsyncMock(),
-        )
+        digest_by_event(event_handlers)
 
 
 def test_event_handler_rejects_aggregation_and_digest_buffering_together():
@@ -1368,63 +1309,63 @@ def test_operator_group_aggregator_collapses_intermediate_and_final_updates():
 
 
 @pytest.mark.asyncio
-async def test_aggregation_window_remains_pending_when_emit_fails():
+async def test_aggregation_window_remains_pending_when_emit_fails(chain_state):
     block_events = [
         _make_signing_keys_event(count=1, log_index=1),
         _make_signing_keys_event(count=2, log_index=2),
     ]
-    bot_data = {}
     harness = _make_processing_harness(
+        chain_state,
         aggregation_group=AggregationGroups.TOTAL_SIGNING_KEY_COUNTS,
-        bot_data=bot_data,
     )
     harness.sink.emit.side_effect = RuntimeError("queue unavailable")
 
     for event in block_events:
-        await harness.runtime.handle_event(event)
+        await harness.processor.handle_events([event])
     with pytest.raises(RuntimeError, match="queue unavailable"):
-        await harness.runtime.handle_block(Block(number=123))
+        await harness.processor.handle_block(Block(number=123))
 
     event_names = frozenset({TOTAL_SIGNING_KEYS_COUNT_CHANGED})
     window = NodeOperatorEventAggregator(
         group=AggregationGroups.TOTAL_SIGNING_KEY_COUNTS,
         event_names=event_names,
     ).window_for(block_events[0])
-    window = window.with_event(block_events[0]).with_event(block_events[1])
-    store = BotStorage(bot_data).aggregation_windows
-    assert store.pending() == [window]
+    window = replace(window, events=tuple(block_events))
+    assert [w for w, _ in await chain_state.ready_windows(123)] == [window]
 
 
 @pytest.mark.asyncio
-async def test_explicit_replay_emits_completed_aggregation_again():
+async def test_explicit_replay_emits_completed_aggregation_again(chain_state):
     event = _make_signing_keys_event(count=1, log_index=1)
     harness = _make_processing_harness(
+        chain_state,
         aggregation_group=AggregationGroups.TOTAL_SIGNING_KEY_COUNTS,
     )
 
-    await harness.aggregation.handle_event(event)
-    await harness.aggregation.handle_block(event.block)
-    await harness.aggregation.handle_event(event)
-    await harness.aggregation.handle_block(event.block)
+    await harness.processor.handle_events([event])
+    await harness.processor.handle_block(Block(event.block))
+    await harness.processor.handle_events([event])
+    await harness.processor.handle_block(Block(event.block))
 
     assert harness.sink.emit.await_count == 2
 
 
 @pytest.mark.asyncio
-async def test_explicit_replay_closes_multi_block_window_on_replayed_block():
+async def test_explicit_replay_closes_multi_block_window_on_replayed_block(chain_state):
     aggregation_group = AggregationGroup(name="replayed_group", window_blocks=3)
     first_event = _make_signing_keys_event(count=1, block=100, log_index=1)
     last_event = _make_signing_keys_event(count=2, block=102, log_index=2)
+    await chain_state.checkpoint(500)
     harness = _make_processing_harness(
+        chain_state,
         aggregation_group=aggregation_group,
-        bot_data={"block": 500},
     )
 
-    await harness.aggregation.handle_event(first_event)
-    await harness.aggregation.handle_event(last_event)
+    await harness.processor.handle_events([first_event])
+    await harness.processor.handle_events([last_event])
 
     harness.sink.emit.assert_not_awaited()
-    await harness.aggregation.handle_block(102)
+    await harness.processor.handle_block(Block(102))
 
     harness.sink.emit.assert_awaited_once()
     emitted = harness.sink.emit.await_args.args[0]
@@ -1432,7 +1373,7 @@ async def test_explicit_replay_closes_multi_block_window_on_replayed_block():
 
 
 @pytest.mark.asyncio
-async def test_multi_block_aggregation_window_schedules_lazy_flush():
+async def test_multi_block_aggregation_window_schedules_lazy_flush(chain_state):
     aggregation_group = AggregationGroup(
         name="total_signing_key_counts",
         window_blocks=3,
@@ -1444,38 +1385,40 @@ async def test_multi_block_aggregation_window_schedules_lazy_flush():
     event = _make_signing_keys_event(count=1, block=100, log_index=1)
     later_event = _make_signing_keys_event(count=2, block=101, log_index=2)
     harness = _make_processing_harness(
+        chain_state,
         aggregation_group=aggregation_group,
         event_names=frozenset({TOTAL_SIGNING_KEYS_COUNT_CHANGED}),
     )
 
-    await harness.aggregation.handle_event(event)
-    await harness.aggregation.handle_event(later_event)
+    await harness.processor.handle_events([event])
+    await harness.processor.handle_events([later_event])
 
     harness.sink.emit.assert_not_awaited()
-    assert harness.storage.state.aggregation_windows.pending() == [
-        aggregator.window_for(event).with_event(event).with_event(later_event)
+    assert [w for w, _ in await chain_state.ready_windows(102)] == [
+        replace(aggregator.window_for(event), events=(event, later_event))
     ]
-    await harness.aggregation.handle_block(102)
+    await harness.processor.handle_block(Block(102))
     harness.sink.emit.assert_awaited_once()
 
 
 @pytest.mark.asyncio
-async def test_aggregation_window_deduplicates_replayed_event():
+async def test_aggregation_window_deduplicates_replayed_event(chain_state):
     event = _make_signing_keys_event(count=1, block=100, log_index=1)
     harness = _make_processing_harness(
+        chain_state,
         aggregation_group=AggregationGroups.TOTAL_SIGNING_KEY_COUNTS,
     )
 
-    await harness.aggregation.handle_event(event)
-    await harness.aggregation.handle_event(event)
-    await harness.aggregation.handle_block(100)
+    await harness.processor.handle_events([event])
+    await harness.processor.handle_events([event])
+    await harness.processor.handle_block(Block(100))
 
     emitted = harness.sink.emit.await_args.args[0]
     assert emitted.source_events == (event,)
 
 
 @pytest.mark.asyncio
-async def test_pending_aggregation_window_resumes_from_persisted_state():
+async def test_pending_aggregation_window_resumes_from_persisted_state(chain_state):
     aggregation_group = AggregationGroup(
         name="total_signing_key_counts",
         window_blocks=3,
@@ -1486,185 +1429,108 @@ async def test_pending_aggregation_window_resumes_from_persisted_state():
     )
     first_event = _make_signing_keys_event(count=1, block=100, log_index=1)
     second_event = _make_signing_keys_event(count=2, block=102, log_index=2)
-    window = aggregator.window_for(first_event).with_event(first_event).with_event(second_event)
-    bot_data = {}
-    store = BotStorage(bot_data).aggregation_windows
-    store.upsert_pending(window)
-    bot_data["block"] = 102
+    for event in (first_event, second_event):
+        await chain_state.append(
+            [BufferedEvent(event, aggregator.group.name, aggregator.window_for(event))]
+        )
+    await chain_state.checkpoint(102)
+    await chain_state.database.close()
+    await chain_state.database.open(123)
+    chain_state = ChainState(chain_state.database)
+    await chain_state.load()
     harness = _make_processing_harness(
+        chain_state,
         aggregation_group=aggregation_group,
         event_names=aggregator.event_names,
-        bot_data=bot_data,
     )
 
-    await harness.aggregation.resume_pending()
+    await harness.processor.resume_pending()
 
-    assert store.pending() == []
+    assert chain_state.pending_windows == 0
     harness.sink.emit.assert_awaited_once()
     emitted = harness.sink.emit.await_args.args[0]
     assert isinstance(emitted, EventNotification)
     assert emitted.source_events == (first_event, second_event)
 
 
-async def test_legacy_top_up_windows_are_merged_before_resuming():
-    enabled = replace(_make_event(123), event=TOP_UP_ALLOCATION_ENABLED)
-    disabled = replace(enabled, event=TOP_UP_ALLOCATION_DISABLED, log_index=1)
-    another_operator = replace(enabled, args={"nodeOperatorId": 2}, log_index=2)
-    future = replace(enabled, block=124, tx=HexBytes("0xfeedbeef"))
-
-    bot_data = {"block": 123}
-    store = BotStorage(bot_data).aggregation_windows
-    aggregator = TopUpAllocationAggregator()
-    for event, group in (
-        (enabled, "top_up_allocations_enabled"),
-        (disabled, "top_up_allocations_disabled"),
-        (future, "top_up_allocations_enabled"),
-    ):
-        legacy = replace(
-            aggregator.window_for(event), group=group, event_names=frozenset({event.event})
-        )
-        store.upsert_pending(legacy.with_event(event))
-    # A previous conversion may already have copied one of the source events.
-    store.upsert_pending(
-        aggregator.window_for(enabled).with_event(enabled).with_event(another_operator)
-    )
-
-    storage = BotStorage(bot_data)
-    migrate_top_up_allocation_windows(storage.aggregation_windows)
-    migrate_top_up_allocation_windows(storage.aggregation_windows)
-    windows = {window.start_block: window for window in storage.aggregation_windows.pending()}
-    assert set(windows) == {123, 124}
-    assert set(window.group for window in windows.values()) == {aggregator.group.name}
-    assert windows[123].events == (enabled, another_operator, disabled)
-    assert windows[124].events == (future,)
-
-    sink = _FakeNotificationSink()
-    coordinator = AggregationCoordinator(
-        storage=lambda: storage, emit_notification=sink.emit, aggregators=(aggregator,)
-    )
-    await coordinator.resume_pending()
-
-    notices = [call.args[0] for call in sink.emit.await_args_list]
-    assert {notice.event: notice.source_events for notice in notices} == {
-        TOP_UP_ALLOCATION_DISABLED: (disabled,),
-        TOP_UP_ALLOCATION_ENABLED: (another_operator,),
-    }
-    assert storage.aggregation_windows.pending() == [windows[124]]
-
-
 @pytest.mark.asyncio
-async def test_unknown_persisted_aggregation_window_is_discarded(caplog):
+async def test_unknown_persisted_aggregation_window_is_discarded(chain_state, caplog):
     window = AggregationWindow(
         group="removed_group",
         aggregation_key=AggregationKey.global_key(),
         start_block=100,
         end_block=100,
-        event_names=frozenset({"RemovedEvent"}),
     )
     harness = _make_processing_harness(
+        chain_state,
         aggregation_group=None,
         event_names=frozenset(),
     )
-    store = harness.storage.state.aggregation_windows
-    store.upsert_pending(window)
+    await chain_state.append([BufferedEvent(_make_event(block=100), window.group, window)])
 
     with caplog.at_level("WARNING"):
-        await harness.aggregation.handle_block(100)
+        await harness.processor.handle_block(Block(100))
 
-    assert store.pending() == []
+    assert chain_state.pending_windows == 0
     assert "Discarding aggregation window without registered aggregator" in caplog.text
     harness.sink.emit.assert_not_awaited()
 
 
 @pytest.mark.asyncio
-async def test_pending_aggregation_uses_replaced_application_bot_data(fake_contract_addresses):
-    from sentinel.app.module_adapter import build_module_adapter_from_addresses
-
-    cfg = _make_config()
-    w3 = _FakeW3()
-    set_config(cfg)
-    try:
-        chain = SharedChainConnection(w3)
-        module_adapter = build_module_adapter_from_addresses(
-            fake_contract_addresses(), w3, cfg.module_ui_url, chain
-        )
-        aggregation_group = AggregationGroup(
-            name="total_signing_key_counts",
-            window_blocks=3,
-        )
-        module_adapter.event_aggregators = lambda: (
-            NodeOperatorEventAggregator(
-                group=aggregation_group,
-                event_names=frozenset({TOTAL_SIGNING_KEYS_COUNT_CHANGED}),
-            ),
-        )
-        initial_bot_data = {}
-        application = SimpleNamespace(
-            bot_data=initial_bot_data,
-            update_queue=SimpleNamespace(put=AsyncMock()),
-        )
-        subscription = ModuleRuntimeSupervisor(
-            lambda: w3,
-            config=cfg,
-            chain=chain,
-            health=HealthState(),
-            module_adapter=module_adapter,
-            storage=lambda: BotStorage(application.bot_data),
-            emit_notification=TelegramNotificationSink(application).emit,
-        )
-
-        persisted_bot_data = {"block": 102}
-        application.bot_data = persisted_bot_data
-        aggregator = NodeOperatorEventAggregator(
-            group=aggregation_group,
-            event_names=frozenset({TOTAL_SIGNING_KEYS_COUNT_CHANGED}),
-        )
-        block_events = [
-            _make_signing_keys_event(count=1, block=100, log_index=1),
-            _make_signing_keys_event(count=2, block=102, log_index=2),
-        ]
-        window = aggregator.window_for(block_events[0])
-        for event in block_events:
-            window = window.with_event(event)
-        store = BotStorage(persisted_bot_data).aggregation_windows
-        store.upsert_pending(window)
-
-        await subscription.module_runtime.resume_pending_aggregations()
-
-        assert store.pending() == []
-        assert "aggregation_windows" not in initial_bot_data
-        application.update_queue.put.assert_awaited_once()
-    finally:
-        clear_config()
-
-
-@pytest.mark.asyncio
-async def test_process_event_log_does_not_advance_persisted_block():
-    harness = _make_processing_harness(
-        aggregation_group=None,
-        event_names=frozenset(),
-        bot_data={"block": 100},
+async def test_pending_aggregation_is_emitted_once_on_restart(chain_state):
+    group = AggregationGroup(name="total_signing_key_counts", window_blocks=3)
+    harness = _make_processing_harness(chain_state, aggregation_group=group)
+    events = [
+        _make_signing_keys_event(count=1, block=100, log_index=1),
+        _make_signing_keys_event(count=2, block=102, log_index=2),
+    ]
+    await harness.processor.handle_events(events)
+    await chain_state.checkpoint(102)
+    await chain_state.database.close()
+    await chain_state.database.open(123)
+    restored = ChainState(chain_state.database)
+    await restored.load()
+    assert restored.pending_windows == 1
+    application = SimpleNamespace(update_queue=SimpleNamespace(put=AsyncMock()))
+    processor = EventProcessor(
+        state=restored,
+        process_event=AsyncMock(),
+        emit_notification=TelegramNotificationSink(application).emit,
+        digests={},
+        aggregators=(
+            NodeOperatorEventAggregator(group, frozenset({TOTAL_SIGNING_KEYS_COUNT_CHANGED})),
+        ),
     )
-
-    await harness.runtime.handle_event(_make_event(block=200))
-
-    assert harness.storage.state.block.value == 100
+    await processor.resume_pending()
+    await processor.resume_pending()
+    assert restored.pending_windows == 0
+    application.update_queue.put.assert_awaited_once_with(EventNotification(tuple(events)))
 
 
 @pytest.mark.asyncio
-async def test_handle_event_log_does_not_advance_persisted_block():
+async def test_process_event_log_does_not_advance_persisted_block(chain_state):
+    await chain_state.checkpoint(100)
+    harness = _make_processing_harness(chain_state, aggregation_group=None, event_names=frozenset())
+
+    await harness.processor.handle_events([_make_event(block=200)])
+
+    assert chain_state.processed_block == 100
+
+
+@pytest.mark.asyncio
+async def test_handle_event_log_does_not_advance_persisted_block(chain_state):
     sub = _make_notification_handler(event_messages_return=None)
-    context = _make_context(block=100)
+    context = await _make_context(chain_state, block=100)
 
     await sub.handle_event_log(EventNotification.from_event(_make_event(block=200)), context)
 
-    assert context.bot_storage.block.value == 100
+    assert chain_state.processed_block == 100
 
 
 @pytest.mark.asyncio
-async def test_notification_log_is_emitted_only_with_sent_messages(caplog):
+async def test_notification_log_is_emitted_only_with_sent_messages(chain_state, caplog):
     sub = _make_notification_handler(event_messages_return=None)
-    context = _make_context(block=100)
+    context = await _make_context(chain_state, block=100)
 
     with caplog.at_level("INFO", logger="sentinel.app.telegram_adapters"):
         await sub.handle_event_log(EventNotification.from_event(_make_event(block=200)), context)
@@ -1677,21 +1543,11 @@ async def test_notification_log_is_emitted_only_with_sent_messages(caplog):
 
 
 @pytest.mark.asyncio
-async def test_notification_log_includes_messages_sent_count(caplog):
+async def test_notification_log_includes_messages_sent_count(chain_state, caplog):
     plan = NotificationPlan.broadcast("Test notification")
     sub = _make_notification_handler(event_messages_return=plan)
-    context = SimpleNamespace(
-        bot_storage=BotStorage(
-            {
-                "block": 100,
-                "user_ids": {100},
-                "group_ids": set(),
-                "channel_ids": set(),
-                "no_ids_to_chats": {},
-            }
-        ),
-        bot=SimpleNamespace(send_message=AsyncMock()),
-    )
+    context = await _make_context(chain_state, 100)
+    await Subscriptions(chain_state.database).membership(100, "private", True)
 
     with caplog.at_level("INFO", logger="sentinel.app.telegram_adapters"):
         await sub.handle_event_log(EventNotification.from_event(_make_event(block=200)), context)
@@ -1710,26 +1566,15 @@ async def test_notification_log_includes_messages_sent_count(caplog):
 
 
 @pytest.mark.asyncio
-async def test_per_chat_notification_sends_one_filtered_digest_per_chat():
+async def test_per_chat_notification_sends_one_filtered_digest_per_chat(chain_state):
     plan = NotificationPlan.per_chat(
         node_operator_ids={"1", "2"},
         render=lambda node_operator_ids: (",".join(sorted(node_operator_ids)),),
     )
     sub = _make_notification_handler(event_messages_return=plan)
-    context = SimpleNamespace(
-        bot_storage=BotStorage(
-            {
-                "user_ids": {100, 200, 300},
-                "group_ids": set(),
-                "channel_ids": set(),
-                "no_ids_to_chats": {
-                    "1": {100, 300},
-                    "2": {200, 300},
-                },
-            }
-        ),
-        bot=SimpleNamespace(send_message=AsyncMock()),
-    )
+    context = await _make_context(chain_state, 100)
+    for chat, ops in [(100, ["1"]), (200, ["2"]), (300, ["1", "2"])]:
+        await Subscriptions(chain_state.database).follow(chat, "private", ops)
 
     await sub.handle_event_log(EventNotification.from_event(_make_event(block=200)), context)
 
@@ -1745,26 +1590,15 @@ async def test_per_chat_notification_sends_one_filtered_digest_per_chat():
 
 
 @pytest.mark.asyncio
-async def test_per_chat_renderer_selects_specific_message_or_fallback():
+async def test_per_chat_renderer_selects_specific_message_or_fallback(chain_state):
     plan = NotificationPlan.per_chat(
         {"1", "2"},
         lambda node_operator_ids: ("specific",) if "1" in node_operator_ids else ("fallback",),
     )
     sub = _make_notification_handler(event_messages_return=plan)
-    context = SimpleNamespace(
-        bot_storage=BotStorage(
-            {
-                "user_ids": {100, 200, 300},
-                "group_ids": set(),
-                "channel_ids": set(),
-                "no_ids_to_chats": {
-                    "1": {100, 300},
-                    "2": {200, 300},
-                },
-            }
-        ),
-        bot=SimpleNamespace(send_message=AsyncMock()),
-    )
+    context = await _make_context(chain_state, 100)
+    for chat, ops in [(100, ["1"]), (200, ["2"]), (300, ["1", "2"])]:
+        await Subscriptions(chain_state.database).follow(chat, "private", ops)
 
     await sub.handle_event_log(EventNotification.from_event(_make_event(block=200)), context)
 
@@ -1779,41 +1613,33 @@ async def test_per_chat_renderer_selects_specific_message_or_fallback():
 
 
 @pytest.mark.asyncio
-async def test_handle_event_log_does_not_regress_persisted_block():
+async def test_handle_event_log_does_not_regress_persisted_block(chain_state):
     sub = _make_notification_handler(event_messages_return=None)
-    context = _make_context(block=500)
+    context = await _make_context(chain_state, block=500)
 
     await sub.handle_event_log(EventNotification.from_event(_make_event(block=300)), context)
 
-    assert context.bot_storage.block.value == 500
+    assert chain_state.processed_block == 500
 
 
 @pytest.mark.asyncio
-async def test_handle_event_log_does_not_advance_block_with_notification_plan():
+async def test_handle_event_log_does_not_advance_block_with_notification_plan(chain_state):
     plan = NotificationPlan.broadcast("Test notification")
     sub = _make_notification_handler(event_messages_return=plan)
-    context = _make_context(block=100)
+    context = await _make_context(chain_state, block=100)
 
     await sub.handle_event_log(EventNotification.from_event(_make_event(block=200)), context)
 
-    assert context.bot_storage.block.value == 100
+    assert chain_state.processed_block == 100
 
 
 @pytest.mark.asyncio
-async def test_handle_curated_release_broadcast_reaches_chats_without_subscriptions():
+async def test_handle_curated_release_broadcast_reaches_chats_without_subscriptions(chain_state):
     plan = NotificationPlan.broadcast("Curated Module is live!")
     sub = _make_notification_handler(event_messages_return=plan)
-    context = SimpleNamespace(
-        bot_storage=BotStorage(
-            {
-                "user_ids": {100},
-                "group_ids": {200},
-                "channel_ids": {300},
-                "no_ids_to_chats": {},
-            }
-        ),
-        bot=SimpleNamespace(send_message=AsyncMock()),
-    )
+    context = await _make_context(chain_state, 100)
+    for chat, kind in [(100, "private"), (200, "group"), (300, "channel")]:
+        await Subscriptions(chain_state.database).membership(chat, kind, True)
 
     await sub.handle_event_log(EventNotification.from_event(_make_event(block=200)), context)
 
@@ -1825,29 +1651,23 @@ async def test_handle_curated_release_broadcast_reaches_chats_without_subscripti
 
 
 @pytest.mark.asyncio
-async def test_process_new_block_advances_persisted_block():
-    harness = _make_processing_harness(
-        aggregation_group=None,
-        event_names=frozenset(),
-        bot_data={"block": 100},
-    )
+async def test_process_new_block_advances_persisted_block(chain_state):
+    await chain_state.checkpoint(100)
+    harness = _make_processing_harness(chain_state, aggregation_group=None, event_names=frozenset())
 
-    await harness.runtime.handle_block(Block(number=200))
+    await harness.processor.handle_block(Block(number=200))
 
-    assert harness.storage.state.block.value == 200
+    assert chain_state.processed_block == 200
 
 
 @pytest.mark.asyncio
-async def test_process_new_block_does_not_regress_persisted_block():
-    harness = _make_processing_harness(
-        aggregation_group=None,
-        event_names=frozenset(),
-        bot_data={"block": 500},
-    )
+async def test_process_new_block_does_not_regress_persisted_block(chain_state):
+    await chain_state.checkpoint(500)
+    harness = _make_processing_harness(chain_state, aggregation_group=None, event_names=frozenset())
 
-    await harness.runtime.handle_block(Block(number=300))
+    await harness.processor.handle_block(Block(number=300))
 
-    assert harness.storage.state.block.value == 500
+    assert chain_state.processed_block == 500
 
 
 @pytest.mark.asyncio
@@ -1855,17 +1675,65 @@ async def test_process_new_block_does_not_regress_persisted_block():
     ("head", "expected_checkpoint"),
     [(0, 0), (1, 0), (25_586_956, 25_586_955)],
 )
-async def test_establish_initial_checkpoint_persists_pre_head_boundary(
-    head: int,
-    expected_checkpoint: int,
+async def test_initial_subscription_persists_pre_head_boundary(
+    supervisor, chain_state, head: int, expected_checkpoint: int
 ):
-    supervisor = ModuleRuntimeSupervisor.__new__(ModuleRuntimeSupervisor)
-    supervisor._storage = _FakeSubscriptionStorage({"block": 0})
-    supervisor.get_block_number = AsyncMock(return_value=head)
-    supervisor.catch_up_from = AsyncMock()
+    raw = supervisor.raw_subscription
+    raw.get_block_number = AsyncMock(return_value=head)
+    raw.replay_blocks = AsyncMock()
+    task = asyncio.create_task(supervisor.subscribe())
+    try:
+        await supervisor.wait_until_subscribed(timeout=2)
+        state = ChainState(chain_state.database)
+        await state.load()
+        assert state.processed_block == expected_checkpoint
+        raw.replay_blocks.assert_not_awaited()
+    finally:
+        supervisor.request_shutdown()
+        await task
 
-    result = await supervisor.establish_initial_checkpoint()
 
-    assert result == expected_checkpoint
-    assert supervisor._storage.state.block.value == expected_checkpoint
-    supervisor.catch_up_from.assert_not_awaited()
+async def test_backfill_checkpoints_only_after_last_batch_and_replays_idempotently(chain_state):
+    from sqlalchemy import text
+    from sqlalchemy.exc import IntegrityError
+
+    await chain_state.checkpoint(9)
+    subscription = _make_raw_subscription()
+    harness = _make_processing_harness(
+        chain_state, aggregation_group=AggregationGroups.VALIDATOR_WITHDRAWALS
+    )
+    subscription.add_event_consumer(harness.processor)
+    subscription.add_block_consumer(harness.processor)
+    events = [
+        _make_signing_keys_event(block=10 + i // REPLAY_EVENT_BATCH, log_index=i, count=1)
+        for i in range(REPLAY_EVENT_BATCH + 3)
+    ]
+    subscription._event_log_reader = SimpleNamespace(
+        connected_w3=AsyncMock(return_value=object()), fetch_events=AsyncMock(return_value=events)
+    )
+    try:
+        # Interrupt the second write, after a durable prefix. No cursor may skip the suffix.
+        async with chain_state.database.transaction() as session:
+            await session.execute(
+                text(f"""CREATE TRIGGER fail_log BEFORE INSERT ON pending_events
+                WHEN NEW.log_index={REPLAY_EVENT_BATCH + 1} BEGIN SELECT RAISE(ABORT,'aborted'); END""")
+            )
+        with pytest.raises(IntegrityError):
+            await subscription.replay_blocks(10, 11)
+        await chain_state.database.close()
+        await chain_state.database.open(123)
+        await chain_state.load()
+        assert (chain_state.processed_block, chain_state.pending_windows) == (9, 1)
+        assert len((await chain_state.ready_windows(14))[0][0].events) == REPLAY_EVENT_BATCH
+        async with chain_state.database.transaction() as session:
+            await session.execute(text("DROP TRIGGER fail_log"))
+        await subscription.replay_blocks(10, 11)
+        assert (chain_state.processed_block, chain_state.pending_windows) == (11, 1)
+        harness.sink.emit.assert_not_awaited()
+        subscription._event_log_reader.fetch_events.return_value = []
+        await subscription.replay_blocks(12, 14)
+        assert (chain_state.processed_block, chain_state.pending_windows) == (14, 0)
+        harness.sink.emit.assert_awaited_once()
+        assert harness.sink.emit.await_args.args[0].source_events == tuple(events)
+    finally:
+        clear_config()

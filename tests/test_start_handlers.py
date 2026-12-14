@@ -1,28 +1,31 @@
-from asyncio import Lock
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
 import pytest
-from telegram import CallbackQuery, Update, User
-from telegram.ext import ApplicationBuilder, ContextTypes, ExtBot
-
 from sentinel.alertmanager_auth import AlertmanagerSource
-from sentinel.app.alertmanager_storage import AlertmanagerPreferences
 from sentinel.app.application import SentinelApplication
+from sentinel.app.chats import AlertmanagerPreferences, Subscriptions
 from sentinel.app.context import BotContext
+from sentinel.app.database import RuntimeIdentity
 from sentinel.handlers import build_conversation_handler
 from sentinel.handlers.start import (
     FOLLOW_OPERATOR_PAGE_PREFIX,
     FOLLOW_OPERATOR_PREFIX,
+    UNFOLLOW_OPERATOR_PREFIX,
     _build_operator_keyboard,
-    _format_following,
     _followed_operator_options,
+    _format_following,
     _parse_node_operator_ids,
+    follow_node_operator_button,
+    follow_node_operator_message,
+    unfollow_node_operator_button,
+    unfollow_node_operator_message,
 )
-from sentinel.app.storage import RuntimeIdentity
 from sentinel.module_types import ModuleType
 from sentinel.modules.base import NodeOperatorOption
 from sentinel.modules.curated.texts import CuratedTexts
+from telegram import CallbackQuery, Update, User
+from telegram.ext import ApplicationBuilder, ContextTypes, ExtBot
 
 
 class _FakeModuleAdapter:
@@ -65,6 +68,74 @@ def test_parse_node_operator_ids_merges_decimal_aliases():
 
 def test_parse_node_operator_ids_rejects_empty_comma_items():
     assert _parse_node_operator_ids("1, , 2") == []
+
+
+@pytest.fixture
+def operator_menu(subscriptions):
+    chat = SimpleNamespace(id=-100, type="supergroup")
+    update = SimpleNamespace(
+        effective_chat=chat,
+        message=SimpleNamespace(chat_id=chat.id, chat=chat, reply_text=AsyncMock(), text=None),
+        callback_query=SimpleNamespace(
+            answer=AsyncMock(), edit_message_text=AsyncMock(), data=None
+        ),
+    )
+    adapter = SimpleNamespace(
+        texts=CuratedTexts, is_valid_operator_id=AsyncMock(side_effect=lambda n: n < 10)
+    )
+    runtime = SimpleNamespace(subscriptions=subscriptions, module_adapter=adapter)
+    return update, SimpleNamespace(runtime=runtime)
+
+
+async def test_messages_and_buttons_share_durable_subscriptions(
+    operator_menu, subscriptions, database
+):
+    update, context = operator_menu
+    update.message.text = "01, #1, 2, 99"
+    await follow_node_operator_message(update, context)
+    assert await subscriptions.following(-100) == set()
+    update.message.text = "01, #1, 2"
+    await follow_node_operator_message(update, context)
+    assert await subscriptions.following(-100) == {"1", "2"}
+    assert await subscriptions.targets(["1"]) == {-100}
+    update.callback_query.data = FOLLOW_OPERATOR_PREFIX + "003"
+    await follow_node_operator_button(update, context)
+    assert update.callback_query.edit_message_text.await_args.kwargs[
+        "text"
+    ] == CuratedTexts.NODE_OPERATOR_FOLLOWED.format(3)
+
+    await database.close()
+    await database.open(123)
+    update.message.text = "1, 99"
+    await unfollow_node_operator_message(update, context)
+    assert await subscriptions.following(-100) == {"1", "2", "3"}
+    update.message.text = "01, 2"
+    await unfollow_node_operator_message(update, context)
+    assert await subscriptions.following(-100) == {"3"}
+    update.callback_query.data = UNFOLLOW_OPERATOR_PREFIX + "03"
+    await unfollow_node_operator_button(update, context)
+    assert await subscriptions.targets() == set()
+    assert await subscriptions.following(-100) == set()
+
+
+async def test_follow_validation_finishes_after_group_upgrade_and_departure(
+    operator_menu, subscriptions
+):
+    update, context = operator_menu
+    await subscriptions.membership(-100, "group", True)
+
+    async def validate(operator_id):
+        await subscriptions.migrate_chat(-100, -200)
+        await subscriptions.membership(-200, "supergroup", False)
+        return operator_id == 7
+
+    context.runtime.module_adapter.is_valid_operator_id = validate
+    update.callback_query.data = FOLLOW_OPERATOR_PREFIX + "7"
+    await follow_node_operator_button(update, context)
+    assert await subscriptions.following(-200) == {"7"}
+    assert await subscriptions.targets() == set()
+    await subscriptions.membership(-200, "supergroup", True)
+    assert await subscriptions.targets(["07"]) == {-200}
 
 
 async def test_format_following_renders_labeled_operators_as_list():
@@ -135,14 +206,14 @@ async def test_chat_members_can_toggle_an_alertmanager_source(
     application.attach_runtime(
         SimpleNamespace(
             config=SimpleNamespace(
+                admin_ids=set(),
                 alertmanager_webhook_sources=tuple(
                     AlertmanagerSource(source_id, (str(n) * 32,))
                     for n, source_id in enumerate(source_ids)
-                )
+                ),
             ),
             module_adapter=SimpleNamespace(texts=CuratedTexts),
-            chat_migrations=SimpleNamespace(state_lock=Lock()),
-            database=database,
+            subscriptions=Subscriptions(database),
         )
     )
     application.add_handler(build_conversation_handler())
@@ -198,7 +269,7 @@ async def test_chat_members_can_toggle_an_alertmanager_source(
     restore_button = edit.await_args.kwargs["reply_markup"].inline_keyboard[0][0]
     assert restore_button.text == f"{toggled} · {long_id}"
     await database.close()
-    await database.open()
+    await database.open(123)
     async with database.session() as session:
         assert await AlertmanagerPreferences(session).for_chat(chat_id) == {
             long_id: toggled == "On"

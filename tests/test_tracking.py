@@ -1,25 +1,13 @@
-from pathlib import Path
 from types import SimpleNamespace
 from typing import cast
 
 import pytest
-from telegram import Update
-from telegram.ext import ApplicationBuilder
-
-from sentinel.app.application import SentinelApplication
 from sentinel.app.context import BotContext
-from sentinel.app.storage import BotStorage, ChatStorage, create_persistence
-from sentinel.handlers.tracking import chat_migration
+from sentinel.handlers.tracking import chat_migration, track_chats
+from telegram import ChatMember, Update
 
 OLD_CHAT_ID = -100
 NEW_CHAT_ID = -100_200
-
-
-def _build_application(storage_path: Path | None = None):
-    builder = ApplicationBuilder().application_class(SentinelApplication).token("123:TEST")
-    if storage_path is not None:
-        builder.persistence(create_persistence(storage_path))
-    return builder.build()
 
 
 def _migration_message(kind: str):
@@ -38,33 +26,10 @@ def _migration_message(kind: str):
     )
 
 
-def _build_context(application, chat_migrations):
-    bot_storage = BotStorage(application.bot_data)
-    context = SimpleNamespace(
-        application=application,
-        runtime=SimpleNamespace(chat_migrations=chat_migrations),
-        bot_storage=bot_storage,
-        chat_storage=lambda chat_data: ChatStorage(chat_data),
-    )
-    return cast(BotContext, context), bot_storage
-
-
 async def _apply_migrations(context: BotContext, sequence: tuple[str, ...]) -> None:
     for kind in sequence:
         update = cast(Update, SimpleNamespace(message=_migration_message(kind)))
         await chat_migration(update, context)
-
-
-def _per_chat_operator_ids(application) -> set[str]:
-    return set(application.chat_data[NEW_CHAT_ID].get("node_operators", set()))
-
-
-def _mapped_operator_ids(bot_storage: BotStorage) -> set[str]:
-    return {
-        node_operator_id
-        for node_operator_id in bot_storage.node_operator_chats.ids()
-        if NEW_CHAT_ID in bot_storage.node_operator_chats.chats_for(node_operator_id)
-    }
 
 
 @pytest.mark.parametrize(
@@ -77,80 +42,63 @@ def _mapped_operator_ids(bot_storage: BotStorage) -> set[str]:
     ],
 )
 async def test_chat_migration_is_idempotent_for_message_order_and_replay(
-    sequence, database_factory, chat_migrations_factory
+    sequence,
+    database,
+    subscriptions,
 ):
-    application = _build_application()
-    application.chat_data[OLD_CHAT_ID]["node_operators"] = {"42"}
-    application.bot_data.update(
-        {
-            "group_ids": {OLD_CHAT_ID},
-            "no_ids_to_chats": {"42": {OLD_CHAT_ID}},
-        }
+    await subscriptions.follow(OLD_CHAT_ID, "group", ["42"])
+    await subscriptions.follow(NEW_CHAT_ID, "supergroup", ["7"])
+    context = cast(
+        BotContext, SimpleNamespace(runtime=SimpleNamespace(subscriptions=subscriptions))
     )
-    context, bot_storage = _build_context(
-        application, chat_migrations_factory(await database_factory(), application)
-    )
-
     await _apply_migrations(context, sequence)
+    await database.close()
+    await database.open(123)
+    assert await subscriptions.following(NEW_CHAT_ID) == {"7", "42"}
+    assert await subscriptions.targets() == {NEW_CHAT_ID}
+    assert await subscriptions.unfollow(NEW_CHAT_ID, ["42"]) == []
+    await _apply_migrations(context, sequence)
+    await subscriptions.membership(OLD_CHAT_ID, "group", False)
+    assert await subscriptions.following(NEW_CHAT_ID) == {"7"}
+    assert await subscriptions.targets(["42"]) == set()
+    assert await subscriptions.targets(["7"]) == {NEW_CHAT_ID}
 
-    assert _per_chat_operator_ids(application) == {"42"}
-    assert _mapped_operator_ids(bot_storage) == {"42"}
-    assert bot_storage.groups.all() == {NEW_CHAT_ID}
 
-    chat_storage = ChatStorage(application.chat_data[NEW_CHAT_ID])
-    assert chat_storage.node_operators.unfollow("42") is True
-    bot_storage.node_operator_chats.unsubscribe("42", NEW_CHAT_ID)
-    assert chat_storage.node_operators.ids() == set()
-    assert _mapped_operator_ids(bot_storage) == set()
-
-
-async def test_chat_migration_merges_preexisting_new_chat_subscriptions(
-    database_factory, chat_migrations_factory
-):
-    application = _build_application()
-    application.chat_data[OLD_CHAT_ID]["node_operators"] = {"42"}
-    application.chat_data[NEW_CHAT_ID]["node_operators"] = {"7"}
-    application.bot_data.update(
-        {
-            "group_ids": {OLD_CHAT_ID, NEW_CHAT_ID},
-            "no_ids_to_chats": {
-                "42": {OLD_CHAT_ID},
-                "7": {NEW_CHAT_ID},
-            },
-        }
+@pytest.mark.parametrize("kind", ["private", "group", "supergroup", "channel"])
+async def test_membership_changes_preserve_follows_and_stop_delivery(subscriptions, kind):
+    await subscriptions.follow(1, kind, ["42"])
+    context = SimpleNamespace(runtime=SimpleNamespace(subscriptions=subscriptions))
+    update = SimpleNamespace(
+        effective_chat=SimpleNamespace(id=1, type=kind), effective_user=SimpleNamespace()
     )
-    context, bot_storage = _build_context(
-        application, chat_migrations_factory(await database_factory(), application)
+    for status, targets in [
+        ((ChatMember.MEMBER, ChatMember.LEFT), set()),
+        ((ChatMember.LEFT, ChatMember.MEMBER), {1}),
+    ]:
+        update.my_chat_member = SimpleNamespace(
+            chat=update.effective_chat,
+            old_chat_member=SimpleNamespace(status=status[0]),
+            new_chat_member=SimpleNamespace(status=status[1]),
+        )
+        await track_chats(update, context)
+        assert await subscriptions.targets() == targets
+        assert await subscriptions.following(1) == {"42"}
+
+
+async def test_restricted_membership_changes_without_status_change(subscriptions):
+    from unittest.mock import Mock
+
+    from telegram import ChatMemberRestricted
+
+    await subscriptions.follow(-100, "supergroup", ["1"])
+    context = SimpleNamespace(runtime=SimpleNamespace(subscriptions=subscriptions))
+    update = SimpleNamespace(
+        my_chat_member=SimpleNamespace(
+            chat=SimpleNamespace(id=-100, type="supergroup"),
+            old_chat_member=Mock(spec=ChatMemberRestricted, is_member=True),
+            new_chat_member=Mock(spec=ChatMemberRestricted, is_member=False),
+        )
     )
-
-    await _apply_migrations(context, ("to",))
-
-    assert _per_chat_operator_ids(application) == {"7", "42"}
-    assert _mapped_operator_ids(bot_storage) == {"7", "42"}
-    assert OLD_CHAT_ID not in application.chat_data
-
-
-async def test_chat_migration_parity_survives_persistence_restart(
-    tmp_path, database_factory, chat_migrations_factory
-):
-    application = _build_application(tmp_path)
-    application.chat_data[OLD_CHAT_ID]["node_operators"] = {"42"}
-    application.bot_data.update(
-        {
-            "group_ids": {OLD_CHAT_ID},
-            "no_ids_to_chats": {"42": {OLD_CHAT_ID}},
-        }
-    )
-    context, _ = _build_context(
-        application, chat_migrations_factory(await database_factory(), application)
-    )
-
-    await _apply_migrations(context, ("to", "from"))
-    await application.update_persistence()
-    await application.persistence.flush()
-
-    restored = create_persistence(tmp_path)
-    restored_chat_data = await restored.get_chat_data()
-    restored_bot_storage = BotStorage(await restored.get_bot_data())
-    assert restored_chat_data[NEW_CHAT_ID]["node_operators"] == {"42"}
-    assert _mapped_operator_ids(restored_bot_storage) == {"42"}
+    await track_chats(update, context)
+    assert await subscriptions.targets() == set()
+    assert await subscriptions.following(-100) == {"1"}

@@ -148,6 +148,6 @@ def register_handlers(runtime: BotRuntime) -> None:
     application.add_handler(
         ChatMemberHandler(tracking.track_chats, ChatMemberHandler.MY_CHAT_MEMBER)
     )
-    application.add_handler(conversation_handler)
     application.add_handler(MessageHandler(filters.StatusUpdate.MIGRATE, tracking.chat_migration))
+    application.add_handler(conversation_handler)
     runtime.notification_handler.register_handlers()
