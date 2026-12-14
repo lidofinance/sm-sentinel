@@ -164,6 +164,31 @@ Admins can broadcast messages via the in-bot Admin panel:
 - Choose `All subscribers` to send a message to every chat subscribed to any node operator, then enter your message.
 - Or choose `By node operator` and enter comma-separated node operator IDs (e.g., `1,2,3`), then enter your message.
 
+### Dry run with Telegram previews
+
+Set `DRY_RUN=true` at deployment and configure `ADMIN_IDS` to enable an additional admin
+feed. The default is `false`. **Subscribers still receive notifications and confirmed
+manual broadcasts are sent normally.** Both modes use the instance's configured
+`FILESTORAGE_PATH`, including existing subscriptions, preferences, checkpoints and queue.
+
+In a **private** chat, open `/start` → **Admin** → **Receive all alerts**. Use **Stop receiving
+all alerts** to opt out. The button and its callback are only available in dry run. The choice
+persists across restarts and is independent of operator subscriptions. An admin following an
+operator can receive both the usual notification and a preview with a routing report.
+
+Previews use the normal Telegram formatting and splitting rules. Each preview gets a separate
+routing report as a reply. On-chain broadcasts appear once in the feed, operator-specific
+messages once per operator, and personalized notifications (including digests) use all
+affected operators together. Reports count ordinary recipients, messages and distinct texts
+before Telegram splitting. They also show the number of Telegram parts for the preview.
+Rendering and send failures are reported by error type when Telegram is reachable.
+
+Alertmanager previews include alerts with zero eligible recipients and show how many chats
+disabled the source. Counts reflect submission time. Subscriber deliveries retain their normal
+durable queue and deduplication rules. Admin previews are best-effort, processed after subscriber
+messages and discarded on restart or when the preview buffer is full. Webhook responses contain
+no routing details.
+
 ## Integration test suite
 
 End-to-end verification for on-chain events lives under `tests/integration`. Each

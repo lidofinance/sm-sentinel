@@ -15,6 +15,7 @@ from sentinel.app.alertmanager_storage import (
     AlertmanagerOutboxFull,
     AlertmanagerPreferences,
 )
+from sentinel.app.dry_run import DryRunDelivery
 from sentinel.app.storage import BotStorage, RuntimeIdentity
 from sentinel.module_types import ModuleType
 from sentinel.services.alertmanager import (
@@ -832,3 +833,111 @@ async def test_worker_survives_errors_and_retries_with_backoff(
     finally:
         worker.cancel()
         await asyncio.gather(worker, return_exceptions=True)
+
+
+async def test_dry_run_delivers_subscribers_first_and_rechecks_preview_access(
+    database, module_adapter_factory, chat_migrations_factory
+):
+    storage = BotStorage({"dry_run_chats": {42, 43}})
+    admins = {42}
+    bot = Mock(
+        markdown_part_count=Mock(return_value=1),
+        send_message=AsyncMock(return_value=Mock(message_id=7)),
+    )
+    preview = DryRunDelivery(bot, lambda: storage, admins)
+    sender = AsyncMock()
+    options = dict(
+        chat_migrations=chat_migrations_factory(database),
+        database=database,
+        chain_id=1,
+        module_adapter=module_adapter_factory(),
+        metrics=AlertmanagerMetrics(CollectorRegistry()),
+        source_ids=frozenset({"evm"}),
+        resolve_chats=lambda operator: {100, 200} if operator == "42" else set(),
+        send_message=sender,
+    )
+    service = AlertmanagerDeliveryService(**options, dry_run=preview)
+    async with database.transaction() as session:
+        await AlertmanagerOutbox(session).enqueue_new(
+            "evm", "live", [("42", 100, "existing")], now=0
+        )
+        await AlertmanagerPreferences(session).set_enabled(
+            200, "evm", enabled=False, default_enabled=True
+        )
+    alerts = (make_alert(), make_alert("7"))
+    assert await service.submit("evm", "batch", alerts) == AlertmanagerSubmission(True, 1)
+    assert await service.submit("evm", "batch", alerts) == AlertmanagerSubmission(False)
+    assert await pending_count(database) == 2
+    assert await service.deliver_one()
+    sender.assert_awaited_once_with(100, "existing")
+    assert await service.deliver_one()
+    assert sender.await_count == 2
+    assert sender.await_args.args == (100, alerts[0].messages(source_id="evm")[0])
+    assert await pending_count(database) == 0
+    bot.send_message.assert_not_awaited()
+    assert await service.deliver_one()
+    assert await service.deliver_one()
+    assert not await service.deliver_one()
+    first, report, second, empty = bot.send_message.await_args_list
+    assert all(c.kwargs["chat_id"] == 42 for c in bot.send_message.await_args_list)
+    assert first.kwargs["text"] == alerts[0].messages(source_id="evm")[0]
+    assert second.kwargs["text"] == alerts[1].messages(source_id="evm")[0]
+    assert "Subscribers: 2" in report.kwargs["text"]
+    assert "Source disabled: 1" in report.kwargs["text"]
+    assert "Planned messages: 1" in report.kwargs["text"]
+    assert "No subscribers" in empty.kwargs["text"]
+    assert report.kwargs["reply_parameters"].message_id == 7
+
+    assert "Queued for subscribers: 1" in report.kwargs["text"]
+    assert await service.submit("evm", "next", alerts) == AlertmanagerSubmission(True, 1)
+    assert await service.deliver_one()
+    admins.clear()
+    assert await service.deliver_one()
+    admins.add(42)
+    storage.dry_run_chats.remove(42)
+    assert await service.deliver_one()
+    assert await pending_count(database) == 0
+    assert bot.send_message.await_count == 4
+    assert await service.submit("evm", "no-admins", alerts) == AlertmanagerSubmission(True, 1)
+    assert await service.deliver_one()
+    assert not await service.deliver_one()
+    assert sender.await_count == 4
+
+
+async def test_failed_batch_only_reports_render_error_and_preserves_retry(
+    database, module_adapter_factory, chat_migrations_factory, monkeypatch
+):
+    storage = BotStorage({"dry_run_chats": {42}})
+    bot = Mock(send_message=AsyncMock())
+    sender = AsyncMock()
+    service = AlertmanagerDeliveryService(
+        chat_migrations=chat_migrations_factory(database),
+        database=database,
+        chain_id=1,
+        module_adapter=module_adapter_factory(),
+        metrics=AlertmanagerMetrics(CollectorRegistry()),
+        source_ids=frozenset({"evm"}),
+        resolve_chats=lambda _: {100},
+        send_message=sender,
+        dry_run=DryRunDelivery(bot, lambda: storage, {42}),
+    )
+    alerts = (make_alert(), make_alert("7"))
+    with monkeypatch.context() as patch:
+        patch.setattr(
+            OperatorAlert, "messages", Mock(side_effect=[("first",), ValueError("private")])
+        )
+        with pytest.raises(ValueError):
+            await service.submit("evm", "retry", alerts)
+    assert await pending_count(database) == 0
+    assert await service.deliver_one()
+    assert not await service.deliver_one()
+    sender.assert_not_awaited()
+    error = bot.send_message.await_args.kwargs["text"]
+    assert "Rendering failed: ValueError" in error and "private" not in error
+    monkeypatch.setattr("sentinel.services.alertmanager.MAX_PENDING_PREVIEWS", 0)
+    assert await service.submit("evm", "retry", alerts) == AlertmanagerSubmission(True, 2)
+    assert await service.deliver_one()
+    assert await service.deliver_one()
+    assert not await service.deliver_one()
+    assert sender.await_count == 2
+    bot.send_message.assert_awaited_once()

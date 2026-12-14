@@ -99,6 +99,7 @@ class Config(BaseModel):
         default=None, gt=0, allow_inf_nan=False
     )
     block_from: int | None = None
+    dry_run: bool = False
     admin_ids: set[int] = Field(default_factory=set)
     deposit_digest_time: time = time(9, tzinfo=timezone.utc)
     alertmanager_webhook_sources: tuple[AlertmanagerSource, ...] = Field(default=(), repr=False)

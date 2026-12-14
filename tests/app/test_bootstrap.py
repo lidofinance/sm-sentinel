@@ -183,8 +183,9 @@ async def test_subscription_start_propagates_early_supervisor_failure():
     ("token", "module_id"),
     [("a" * 43, 3), (None, 3), (None, None), ("a" * 43, None)],
 )
+@pytest.mark.parametrize("dry_run", [False, True])
 async def test_webhook_is_bound_to_validated_rpc_and_discovered_module(
-    monkeypatch, tmp_path, fake_contract_addresses, token, module_id
+    monkeypatch, tmp_path, fake_contract_addresses, token, module_id, dry_run
 ):
     from sentinel.app import bootstrap
 
@@ -193,6 +194,7 @@ async def test_webhook_is_bound_to_validated_rpc_and_discovered_module(
     monkeypatch.setenv("TOKEN", "123:TEST")
     monkeypatch.setenv("FILESTORAGE_PATH", str(tmp_path))
     monkeypatch.delenv("ALERTMANAGER_WEBHOOK_SOURCES", raising=False)
+    monkeypatch.setenv("DRY_RUN", str(dry_run))
     if token:
         monkeypatch.setenv("ALERTMANAGER_WEBHOOK_SOURCES", json.dumps({"evm": [token]}))
     monkeypatch.setattr("sentinel.config._CONFIG", None)
@@ -231,6 +233,9 @@ async def test_webhook_is_bound_to_validated_rpc_and_discovered_module(
         assert arguments["module_adapter"] is adapter_factory.return_value
         assert arguments["database"] is runtime.database
         assert runtime.database.path == tmp_path / "sentinel.sqlite3"
+        assert runtime.application.persistence.filepath == tmp_path / "persistence.pkl"
+        assert (arguments["dry_run"] is not None) is dry_run
+        assert runtime.notification_handler._dry_run is arguments["dry_run"]
         expected_sources = () if token is None else (AlertmanagerSource("evm", (token,)),)
         assert arguments["source_ids"] == frozenset(source.source_id for source in expected_sources)
         assert server_factory.call_args.kwargs["sources"] == expected_sources

@@ -30,9 +30,26 @@ async def admin_menu(update: Update, context: "BotContext") -> States:
         ],
         [InlineKeyboardButton(texts.BUTTON_BACK, callback_data=Callback.BACK.value)],
     ]
-    await query.edit_message_text(
-        text=texts.ADMIN_MENU_TEXT, reply_markup=InlineKeyboardMarkup(keyboard)
-    )
+    title = texts.ADMIN_MENU_TEXT
+    if context.runtime.config.dry_run:
+        chat_id = query.from_user.id
+        chats = context.bot_storage.dry_run_chats
+        if query.data == f"{Callback.ADMIN_DRY_RUN}:1":
+            chats.add(chat_id)
+        elif query.data == f"{Callback.ADMIN_DRY_RUN}:0":
+            chats.remove(chat_id)
+        enabled = chats.contains(chat_id)
+        title += "\n🧪 Dry run previews • Subscribers and broadcasts stay active."
+        keyboard.insert(
+            -1,
+            [
+                InlineKeyboardButton(
+                    "Stop receiving all alerts" if enabled else "Receive all alerts",
+                    callback_data=f"{Callback.ADMIN_DRY_RUN}:{int(not enabled)}",
+                )
+            ],
+        )
+    await query.edit_message_text(text=title, reply_markup=InlineKeyboardMarkup(keyboard))
     return States.ADMIN
 
 

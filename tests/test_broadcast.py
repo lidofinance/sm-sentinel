@@ -34,7 +34,9 @@ def _context():
         BUTTON_SEND_BROADCAST="Send broadcast",
     )
     return SimpleNamespace(
-        runtime=SimpleNamespace(module_adapter=SimpleNamespace(texts=texts)),
+        runtime=SimpleNamespace(
+            config=SimpleNamespace(dry_run=False), module_adapter=SimpleNamespace(texts=texts)
+        ),
         user_data={
             BroadcastSession.PROMPT_CHAT_ID_KEY: PROMPT_CHAT_ID,
             BroadcastSession.PROMPT_MESSAGE_ID_KEY: PROMPT_MESSAGE_ID,
@@ -111,8 +113,10 @@ async def test_stale_selected_confirmation_does_not_send_or_mutate_current_sessi
 
 
 @pytest.mark.asyncio
-async def test_selected_confirmation_consumes_preview_before_sending(monkeypatch):
+@pytest.mark.parametrize("dry_run", [False, True])
+async def test_selected_confirmation_consumes_preview_before_sending(monkeypatch, dry_run):
     context = _context()
+    context.runtime.config.dry_run = dry_run
     update = _callback_update(301)
     resolve_targets = Mock(return_value={500, 501})
     monkeypatch.setattr(
@@ -148,8 +152,10 @@ async def test_selected_confirmation_consumes_preview_before_sending(monkeypatch
 
 
 @pytest.mark.asyncio
-async def test_all_confirmation_is_bound_to_its_preview():
+@pytest.mark.parametrize("dry_run", [False, True])
+async def test_all_confirmation_is_bound_to_its_preview(dry_run):
     context = _context()
+    context.runtime.config.dry_run = dry_run
     context.user_data[BroadcastSession.PREVIEW_MESSAGE_ID_KEY] = 401
     context.bot_storage = SimpleNamespace(
         node_operator_chats=SimpleNamespace(ids=Mock(return_value={"1", "2"})),

@@ -16,6 +16,7 @@ from sentinel.app.contracts import discover_contract_addresses, log_discovered_a
 from sentinel.app.context import BotContext
 from sentinel.app.chat_migration import ChatMigrationService
 from sentinel.app.database import SentinelDatabase
+from sentinel.app.dry_run import DryRunDelivery
 from sentinel.app.health import HealthServer, HealthState
 from sentinel.app.logging import register_sensitive_environment, register_sensitive_values
 from sentinel.app.module_adapter import build_module_adapter_from_addresses
@@ -120,6 +121,7 @@ async def create_runtime() -> BotRuntime:
                 "filestorage_path": cfg.filestorage_path,
                 "block_batch_size": cfg.block_batch_size,
                 "admin_count": len(cfg.admin_ids),
+                "dry_run": cfg.dry_run,
                 "alertmanager_source_count": len(cfg.alertmanager_webhook_sources),
                 "secret_bundle_version": (None if secret_bundle is None else secret_bundle.version),
             },
@@ -220,9 +222,11 @@ async def create_runtime() -> BotRuntime:
             emit_notification=notification_sink.emit,
             backfill_w3=backfill_provider,
         )
+        dry_run = DryRunDelivery(bot, storage, cfg.admin_ids) if cfg.dry_run else None
         notification_handler = TelegramNotificationHandler(
             application,
             lambda: module_supervisor.event_messages,
+            dry_run=dry_run,
         )
         job_context = JobContext(
             config=cfg,
@@ -257,6 +261,7 @@ async def create_runtime() -> BotRuntime:
             chat_migrations=chat_migrations,
             resolve_chats=lambda operator_id: storage().resolve_target_chats({operator_id}),
             send_message=send_alert_message,
+            dry_run=dry_run,
         )
         alertmanager_server = AlertmanagerWebhookServer(
             metrics=DEFAULT_METRICS.alertmanager,

@@ -1,14 +1,18 @@
 import logging
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
+from dataclasses import dataclass
 from typing import TYPE_CHECKING
 
 from telegram import LinkPreviewOptions
 from telegram.constants import ParseMode
 from telegram.ext import Application, TypeHandler
 
+from sentinel.app.dry_run import DryRunDelivery, event_details, routing_report
+from sentinel.app.storage import BotStorage
 from sentinel.models import EventNotification
 from sentinel.notifications import (
     BroadcastDelivery,
+    NotificationDelivery,
     OperatorMessagesDelivery,
     PerChatDelivery,
 )
@@ -28,6 +32,39 @@ class TelegramNotificationSink:
         await self._application.update_queue.put(notification)
 
 
+@dataclass(frozen=True, slots=True)
+class MessageRoute:
+    chats: set[int]
+    message: str
+    operators: frozenset[str] | None
+
+
+def resolve_routes(delivery: NotificationDelivery, storage: BotStorage) -> Iterator[MessageRoute]:
+    """Resolve the same audience and rendered texts for delivery and diagnostics."""
+    actual = storage.actual_chat_ids()
+    subscriptions = storage.node_operator_chats
+    if isinstance(delivery, BroadcastDelivery):
+        operators = delivery.operator_ids
+        chats = actual if operators is None else subscriptions.resolve_targets(operators, actual)
+        yield MessageRoute(chats, delivery.message, operators)
+    elif isinstance(delivery, OperatorMessagesDelivery):
+        for operator, message in delivery.messages.items():
+            yield MessageRoute(
+                subscriptions.chats_for(operator) & actual, message, frozenset({operator})
+            )
+    elif isinstance(delivery, PerChatDelivery):
+        by_chat: dict[int, set[str]] = {}
+        for operator in delivery.operator_ids:
+            for chat in subscriptions.chats_for(operator) & actual:
+                by_chat.setdefault(chat, set()).add(operator)
+        for chat, ids in by_chat.items():
+            operators = frozenset(ids)
+            for message in delivery.render(operators):
+                yield MessageRoute({chat}, message, operators)
+    else:
+        raise RuntimeError(f"Unsupported notification delivery: {delivery!r}")
+
+
 class TelegramNotificationHandler:
     """Deliver EventNotification updates to Telegram chats."""
 
@@ -35,24 +72,30 @@ class TelegramNotificationHandler:
         self,
         application: Application,
         event_messages_provider: Callable[[], "EventMessageEngineBase"],
+        *,
+        dry_run: DryRunDelivery | None = None,
     ) -> None:
+        self._dry_run = dry_run
         self.application = application
         self._event_messages_provider = event_messages_provider
 
-    async def handle_event_log(self, event: EventNotification, context: "BotContext"):
-        plan = await self._event_messages_provider().get_notification_plan(event)
-        if plan is None:
-            return
+    async def handle_event_log(self, event: EventNotification, context: "BotContext") -> None:
+        try:
+            plan = await self._event_messages_provider().get_notification_plan(event)
+            if plan is None:
+                return
 
-        delivery = plan.delivery
-        if isinstance(delivery, BroadcastDelivery):
-            sent_messages = await self._deliver_broadcast(delivery, context)
-        elif isinstance(delivery, OperatorMessagesDelivery):
-            sent_messages = await self._deliver_operator_messages(delivery, context)
-        elif isinstance(delivery, PerChatDelivery):
-            sent_messages = await self._deliver_per_chat(delivery, context)
-        else:  # pragma: no cover - exhaustive runtime guard
-            raise RuntimeError(f"Unsupported notification delivery: {delivery!r}")
+            sent_messages = 0
+            results: list[tuple[MessageRoute, int]] = []
+            for route in resolve_routes(plan.delivery, context.bot_storage):
+                sent = await self._send_to_chats(route.chats, route.message, context)
+                sent_messages += sent
+                if self._dry_run is not None:
+                    results.append((route, sent))
+        except Exception as exc:
+            if self._dry_run is not None:
+                await self._dry_run.render_failure(event, exc)
+            raise
 
         if sent_messages:
             logger.info(
@@ -68,61 +111,50 @@ class TelegramNotificationHandler:
                 },
             )
 
-    async def _deliver_broadcast(
-        self,
-        delivery: BroadcastDelivery,
-        context: "BotContext",
-    ) -> int:
-        bot_storage = context.bot_storage
-        actual_chat_ids = bot_storage.actual_chat_ids()
-        node_operator_chats = bot_storage.node_operator_chats
-        if delivery.operator_ids is None:
-            chats = set(actual_chat_ids)
-        else:
-            chats = node_operator_chats.resolve_targets(
+        if self._dry_run is not None:
+            await self._preview_event(event, plan.delivery, results, self._dry_run)
+
+    @staticmethod
+    async def _preview_event(
+        event: EventNotification,
+        delivery: NotificationDelivery,
+        results: list[tuple[MessageRoute, int]],
+        dry_run: DryRunDelivery,
+    ) -> None:
+        details = event_details(event)
+        if isinstance(delivery, PerChatDelivery):
+            chats = {chat for route, _ in results for chat in route.chats}
+            report = routing_report(
+                f"{details}\nStrategy: Per chat",
                 delivery.operator_ids,
-                actual_chat_ids,
+                subscribers=len(chats),
+                planned=len(results),
+                variants=len({route.message for route, _ in results}),
+                sent=sum(sent for _, sent in results),
             )
-        return await self._send_to_chats(chats, delivery.message, context)
-
-    async def _deliver_operator_messages(
-        self,
-        delivery: OperatorMessagesDelivery,
-        context: "BotContext",
-    ) -> int:
-        bot_storage = context.bot_storage
-        actual_chat_ids = bot_storage.actual_chat_ids()
-        node_operator_chats = bot_storage.node_operator_chats
-        sent_messages = 0
-        for node_operator_id, message in delivery.messages.items():
-            chats = node_operator_chats.chats_for(node_operator_id) & actual_chat_ids
-            sent_messages += await self._send_to_chats(chats, message, context)
-        return sent_messages
-
-    async def _deliver_per_chat(
-        self,
-        delivery: PerChatDelivery,
-        context: "BotContext",
-    ) -> int:
-        bot_storage = context.bot_storage
-        actual_chat_ids = bot_storage.actual_chat_ids()
-        node_operator_chats = bot_storage.node_operator_chats
-        operator_ids_by_chat: dict[int, set[str]] = {}
-
-        for node_operator_id in delivery.operator_ids:
-            for chat_id in node_operator_chats.chats_for(node_operator_id):
-                if chat_id in actual_chat_ids:
-                    operator_ids_by_chat.setdefault(chat_id, set()).add(node_operator_id)
-
-        sent_messages = 0
-        for chat_id, node_operator_ids in operator_ids_by_chat.items():
-            for message in delivery.render(frozenset(node_operator_ids)):
-                sent_messages += await self._send_to_chats(
-                    {chat_id},
-                    message,
-                    context,
+            try:
+                messages = delivery.render(delivery.operator_ids)
+            except Exception as exc:
+                logger.exception("Dry-run rendering for all operators failed")
+                await dry_run.render_failure(event, exc)
+                return
+            for message in messages:
+                await dry_run.preview(message, report)
+        else:
+            strategy = (
+                "Per operator" if isinstance(delivery, OperatorMessagesDelivery) else "Broadcast"
+            )
+            for route, sent in results:
+                count = len(route.chats)
+                report = routing_report(
+                    f"{details}\nStrategy: {strategy}",
+                    route.operators,
+                    subscribers=count,
+                    planned=count,
+                    variants=int(count > 0),
+                    sent=sent,
                 )
-        return sent_messages
+                await dry_run.preview(route.message, report)
 
     @staticmethod
     async def _send_to_chats(chats: set[int], message: str, context: "BotContext") -> int:

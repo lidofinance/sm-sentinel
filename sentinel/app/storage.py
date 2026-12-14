@@ -560,6 +560,7 @@ class BotStorage:
     def __init__(self, bot_data: MutableMapping[str, Any]):
         self._bot_data = bot_data
         self._block = BlockState(bot_data)
+        self.dry_run_chats = ChatIdSet(bot_data, "dry_run_chats")
         self._users = ChatIdSet(bot_data, "user_ids")
         self._groups = ChatIdSet(bot_data, "group_ids")
         self._channels = ChatIdSet(bot_data, "channel_ids")
