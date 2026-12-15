@@ -3,6 +3,7 @@ from dataclasses import fields, replace
 from hexbytes import HexBytes
 import pytest
 from types import SimpleNamespace
+from unittest.mock import AsyncMock
 
 from sentinel.app.contracts import (
     CONTRACT_ABIS_V3,
@@ -11,12 +12,13 @@ from sentinel.app.contracts import (
     CuratedContractAddresses,
 )
 from sentinel.app.module_adapter import build_module_adapter_from_addresses
+from sentinel.app.health import HealthState
 from sentinel.chain import SharedChainConnection
-from sentinel.models import Event
+from sentinel.models import Block, Event
 from sentinel.module_types import ModuleType
 from sentinel.modules.base import BaseModuleAdapter
-from sentinel.modules.side_effects import ModuleEventSideEffects
 from sentinel.modules.texts import BotTexts
+from sentinel.services.aggregation import EventProcessor
 from sentinel.modules.community.adapter import (
     CommunityModuleAdapter,
     CommunityModuleContracts,
@@ -28,9 +30,15 @@ from sentinel.modules.curated.adapter import (
 )
 from sentinel.modules.curated.texts import CuratedTexts
 from sentinel.modules.distribution import DISTRIBUTION_REPORT_EVENTS
+from sentinel.rpc import Subscription
+from sentinel.services.digest import DigestGroups
+from sentinel.web3_events import build_event_bindings
 
 
 class _FakeEth:
+    async def get_block_number(self):
+        return 100
+
     def contract(self, **kwargs):
         return kwargs
 
@@ -46,6 +54,7 @@ class _FakeChain:
 
     async def __aenter__(self):
         self.enter_count += 1
+        return _FakeW3()
 
     async def __aexit__(self, exc_type, exc_val, exc_tb):
         self.exit_count += 1
@@ -56,18 +65,18 @@ class _FakeCall:
         self.value = value
 
     async def call(self, **kwargs):
-        _ = kwargs
+        self.kwargs = kwargs
         return self.value
 
 
 class _FakeModuleFunctions:
     def __init__(self, node_operator_count: int):
-        self.node_operator_count = node_operator_count
         self.node_operator_count_calls = 0
+        self.count_call = _FakeCall(node_operator_count)
 
     def getNodeOperatorsCount(self):
         self.node_operator_count_calls += 1
-        return _FakeCall(self.node_operator_count)
+        return self.count_call
 
 
 class _FakeModuleContract:
@@ -79,16 +88,20 @@ class _FakeMetaRegistryFunctions:
     def __init__(self, names: dict[int, str | None]):
         self.names = names
         self.metadata_ids: list[int] = []
+        self.calls = []
 
     def getOperatorMetadata(self, node_operator_id: int):
         self.metadata_ids.append(node_operator_id)
-        return _FakeCall(
+        call = _FakeCall(
             {
                 "name": self.names.get(node_operator_id),
                 "description": "",
                 "ownerEditsRestricted": False,
             }
         )
+
+        self.calls.append(call)
+        return call
 
 
 class _FakeMetaRegistry:
@@ -146,7 +159,10 @@ def test_community_module_adapter_instantiation():
         chain=_dummy_chain(),
     )
     assert result.module_type == ModuleType.COMMUNITY
-    assert result.side_effect_events() == {"NodeOperatorAdded", "Resumed"}
+    assert {name for name, handler in result.event_handlers.items() if handler.update_state} == {
+        "NodeOperatorAdded",
+        "Resumed",
+    }
     fee_distributor_source = next(
         source for source in result.event_sources() if source.name == "fee_distributor"
     )
@@ -178,12 +194,14 @@ def test_curated_module_adapter_instantiation():
     assert not hasattr(result, "csm_version")
     assert "DepositedSigningKeysCountChanged" in result.catalog_events()
     assert "OperatorGroupCreated" in result.catalog_events()
-    assert "Resumed" in result.catalog_events()
+    assert "Resumed" not in result.catalog_events()
     assert "Initialized" not in result.catalog_events()
     assert "KeyAllocatedBalanceChanged" not in result.catalog_events()
-    assert "KeyAllocatedBalanceChanged" not in result.notifiable_events()
-    assert result.catalog_events() == result.notifiable_events()
-    assert result.side_effect_events() == {"NodeOperatorAdded", "OperatorMetadataSet"}
+    assert {name for name, handler in result.event_handlers.items() if handler.update_state} == {
+        "NodeOperatorAdded",
+        "OperatorMetadataSet",
+        "Resumed",
+    }
     fee_distributor_source = next(
         source for source in result.event_sources() if source.name == "fee_distributor"
     )
@@ -204,7 +222,7 @@ def test_curated_module_adapter_batches_top_up_allocation_events_per_block():
         entry["name"] for entry in result.contract_abis.module if entry["type"] == "event"
     }
     assert event_names <= module_abi_events
-    assert event_names <= result.notifiable_events()
+    assert event_names <= result.catalog_events()
 
     aggregators = {
         event_name: aggregator
@@ -241,6 +259,21 @@ def test_curated_module_adapter_batches_top_up_allocation_events_per_block():
     }
 
 
+@pytest.mark.parametrize("module_type", [ModuleType.COMMUNITY, ModuleType.CURATED])
+def test_subscription_includes_state_and_distribution_inputs_but_skips_disabled_events(module_type):
+    adapter = build_module_adapter_from_addresses(
+        _dummy_addresses(module_type), _FakeW3(), module_ui_url=None, chain=_dummy_chain()
+    )
+    bindings = build_event_bindings(adapter)
+    subscribed = {abi["name"] for abi in bindings.abi_by_topics.values()}
+    assert subscribed == adapter.catalog_events() | {
+        "NodeOperatorAdded",
+        "Resumed",
+        "ModuleFeeDistributed",
+    }
+    assert "KeyAllocatedBalanceChanged" not in subscribed
+
+
 def test_build_curated_module_adapter_uses_curated_module_abi():
     addresses = _dummy_addresses(ModuleType.CURATED)
     assert isinstance(addresses, CuratedContractAddresses)
@@ -255,79 +288,104 @@ def test_build_curated_module_adapter_uses_curated_module_abi():
     assert result.contract_abis.module is CuratedModuleAdapter.contract_abis_for(addresses).module
 
 
-@pytest.mark.asyncio
-async def test_curated_module_adapter_discovers_module_id_after_startup():
-    addresses = replace(
-        _dummy_addresses(ModuleType.CURATED),
-        staking_module_id=None,
+def _unregistered_adapter(module_type: ModuleType) -> tuple[BaseModuleAdapter, _FakeCall]:
+    addresses = replace(_dummy_addresses(module_type), staking_module_id=None)
+    adapter = build_module_adapter_from_addresses(addresses, _FakeW3(), None, _FakeChain())
+    registration = _FakeCall([(5, addresses.module)])
+    router = SimpleNamespace(functions=SimpleNamespace(getStakingModules=lambda: registration))
+    adapter.contracts = replace(adapter.contracts, staking_router=router)
+    return adapter, registration
+
+
+@pytest.mark.parametrize("module_type", [ModuleType.COMMUNITY, ModuleType.CURATED])
+async def test_resumed_discovers_module_id_once_without_notifying(module_type, chain_state):
+    adapter, registration = _unregistered_adapter(module_type)
+    addresses = adapter.addresses
+    resumed = Event("Resumed", {}, 123, HexBytes("0x01"), addresses.module, 0, 0)
+    sink = AsyncMock()
+    processor = EventProcessor(state=chain_state, module_adapter=adapter, emit_notification=sink)
+
+    assert "Resumed" not in adapter.catalog_events()
+    await processor.handle_events([replace(resumed, address=addresses.accounting)])
+    assert adapter.staking_module_id is None
+
+    await processor.handle_events([resumed, replace(resumed, block=124)])
+    assert adapter.staking_module_id == 5
+    assert registration.kwargs == {"block_identifier": 123}
+    assert chain_state.pending_windows == 0
+    sink.assert_not_awaited()
+
+
+@pytest.mark.parametrize("module_type", [ModuleType.COMMUNITY, ModuleType.CURATED])
+@pytest.mark.parametrize("stream", ["replay", "buffered_live"])
+async def test_exit_requests_use_module_id_at_dispatch_in_log_order(
+    module_type, stream, chain_state, monkeypatch, caplog
+):
+    caplog.set_level("INFO", logger="sentinel.services.aggregation")
+    adapter, registration = _unregistered_adapter(module_type)
+    addresses = adapter.addresses
+    sink = AsyncMock()
+    processor = EventProcessor(state=chain_state, module_adapter=adapter, emit_notification=sink)
+    monkeypatch.setattr(
+        "sentinel.rpc.get_config",
+        lambda: SimpleNamespace(block_batch_size=100, process_blocks_requests_per_second=None),
     )
-    assert isinstance(addresses, CuratedContractAddresses)
-    staking_router = SimpleNamespace(
-        functions=SimpleNamespace(
-            getStakingModules=lambda: _FakeCall([(5, addresses.module)]),
+    w3 = SimpleNamespace(
+        provider=SimpleNamespace(is_connected=AsyncMock(return_value=True)), eth=SimpleNamespace()
+    )
+    raw = Subscription(w3, health=HealthState(), module_adapter=adapter)
+    raw.add_event_consumer(processor)
+    raw.add_block_consumer(processor)
+
+    def request(index, module_id):
+        return Event(
+            "ValidatorExitRequest",
+            {"stakingModuleId": module_id, "nodeOperatorId": 42},
+            101,
+            HexBytes("0x01"),
+            addresses.vebo,
+            index,
+            0,
         )
-    )
-    adapter = CuratedModuleAdapter(
-        addresses=addresses,
-        contracts=CuratedModuleContracts(
-            module=object(),
-            accounting=object(),
-            parameters_registry=object(),
-            fee_distributor=object(),
-            exit_penalties=object(),
-            meta_registry=object(),
-            lido_locator=object(),
-            staking_router=staking_router,
-            vebo=object(),
-        ),
-        contract_abis=CuratedModuleAdapter.contract_abis_for(addresses),
-        module_ui_url=None,
-        chain=_FakeChain(),
-    )
-    event = SimpleNamespace(args={"stakingModuleId": 5})
 
-    assert not adapter.staking_module_id_matches(event)
+    resumed = Event("Resumed", {}, 101, HexBytes("0x01"), addresses.module, 1, 0)
+    expected = request(3, 5)
+    events = [request(0, 5), resumed, request(2, 6), expected]
+    topics = {abi["name"]: topic for topic, abi in raw._abi_by_topics.items()}
+    logs = [{"topics": [topics[event.event]], "event": event} for event in events]
 
-    await adapter.refresh_staking_module_id()
+    def decode(_w3, _abi, log):
+        return log["event"]
 
-    assert adapter.staking_module_id_matches(event)
+    if stream == "replay":
+        monkeypatch.setattr("sentinel.web3_event_log_reader.decode_event", decode)
 
+        async def get_logs(params):
+            return [log for log in logs if log["event"].address == params["address"]]
 
-@pytest.mark.asyncio
-async def test_community_module_adapter_discovers_module_id_after_startup():
-    addresses = replace(
-        _dummy_addresses(ModuleType.COMMUNITY),
-        staking_module_id=None,
-    )
-    assert isinstance(addresses, CommunityContractAddresses)
-    staking_router = SimpleNamespace(
-        functions=SimpleNamespace(
-            getStakingModules=lambda: _FakeCall([(3, addresses.module)]),
-        )
-    )
-    adapter = CommunityModuleAdapter(
-        addresses=addresses,
-        contracts=replace(_dummy_contracts(), staking_router=staking_router),
-        contract_abis=CONTRACT_ABIS_V3,
-        module_ui_url=None,
-        chain=_FakeChain(),
-    )
-    vebo_event = SimpleNamespace(args={"stakingModuleId": 3})
-    resumed_event = Event(
-        event="Resumed",
-        args={},
-        block=123,
-        tx=HexBytes("0xdeadbeef"),
-        address=addresses.module,
-        log_index=0,
-        transaction_index=0,
-    )
+        w3.eth.get_logs = get_logs
+        await raw.replay_blocks(101, 101)
+    else:
+        monkeypatch.setattr("sentinel.rpc.decode_event", decode)
+        raw.buffer_live()
+        for log in reversed(logs):
+            await raw._handle_event_log_subscription(SimpleNamespace(result=log))
+        await raw._emit_subscription_block(Block(101))
+        await raw.resume_live()
 
-    assert not adapter.staking_module_id_matches(vebo_event)
-
-    await ModuleEventSideEffects(adapter).process_event(resumed_event)
-
-    assert adapter.staking_module_id_matches(vebo_event)
+    assert registration.kwargs == {"block_identifier": 101}
+    exits = [
+        call.args[0].source_events
+        for call in sink.await_args_list
+        if call.args[0].event == "ValidatorExitRequest"
+    ]
+    assert exits == [(expected,)]
+    assert [
+        record.log_index
+        for record in caplog.records
+        if getattr(record, "event_name", None) == "ValidatorExitRequest"
+    ] == [expected.log_index]
+    assert chain_state.pending_windows == 0
 
 
 def test_adapter_build_event_list_text_filters_catalog_events():
@@ -383,7 +441,6 @@ def test_community_module_adapter_uses_v3_catalog_and_abis():
     }
     assert new_v3_events.issubset(adapter.catalog_events())
     assert "KeyAllocatedBalanceChanged" not in adapter.catalog_events()
-    assert "KeyAllocatedBalanceChanged" not in adapter.notifiable_events()
 
 
 @pytest.mark.asyncio
@@ -404,53 +461,19 @@ async def test_community_module_adapter_validates_operator_ids():
         chain=chain,
     )
 
-    assert await adapter.is_valid_operator_id(0)
-    assert await adapter.is_valid_operator_id(2)
-    assert not await adapter.is_valid_operator_id(3)
-    assert not await adapter.is_valid_operator_id(-1)
+    await adapter.warm_up()
+    assert adapter.is_valid_operator_id(0)
+    assert adapter.is_valid_operator_id(2)
+    assert not adapter.is_valid_operator_id(3)
+    assert not adapter.is_valid_operator_id(-1)
     assert chain.enter_count == 1
     assert chain.exit_count == 1
 
 
-@pytest.mark.asyncio
-async def test_curated_module_adapter_validates_operator_ids():
+def _curated_adapter(module_contract, meta_registry, chain):
     addresses = _dummy_addresses(ModuleType.CURATED)
     assert isinstance(addresses, CuratedContractAddresses)
-    chain = _FakeChain()
-    adapter = CuratedModuleAdapter(
-        addresses=addresses,
-        contracts=CuratedModuleContracts(
-            module=_FakeModuleContract(node_operator_count=3),
-            accounting=object(),
-            parameters_registry=object(),
-            fee_distributor=object(),
-            exit_penalties=object(),
-            meta_registry=object(),
-            lido_locator=object(),
-            staking_router=object(),
-            vebo=object(),
-        ),
-        contract_abis=CuratedModuleAdapter.contract_abis_for(addresses),
-        module_ui_url=None,
-        chain=chain,
-    )
-
-    assert await adapter.is_valid_operator_id(0)
-    assert await adapter.is_valid_operator_id(2)
-    assert not await adapter.is_valid_operator_id(3)
-    assert not await adapter.is_valid_operator_id(-1)
-    assert chain.enter_count == 1
-    assert chain.exit_count == 1
-
-
-@pytest.mark.asyncio
-async def test_curated_module_adapter_lists_labeled_node_operator_options_from_cache():
-    addresses = _dummy_addresses(ModuleType.CURATED)
-    assert isinstance(addresses, CuratedContractAddresses)
-    chain = _FakeChain()
-    meta_registry = _FakeMetaRegistry({0: "Operator Zero", 1: None, 2: "Operator Two"})
-    module_contract = _FakeModuleContract(node_operator_count=3)
-    adapter = CuratedModuleAdapter(
+    return CuratedModuleAdapter(
         addresses=addresses,
         contracts=CuratedModuleContracts(
             module=module_contract,
@@ -468,10 +491,29 @@ async def test_curated_module_adapter_lists_labeled_node_operator_options_from_c
         chain=chain,
     )
 
+
+async def test_curated_module_adapter_validates_operator_ids():
+    chain = _FakeChain()
+    adapter = _curated_adapter(_FakeModuleContract(3), _FakeMetaRegistry({}), chain)
     await adapter.warm_up()
-    options = await adapter.node_operator_options()
-    label = await adapter.node_operator_label(2)
-    options_again = await adapter.node_operator_options()
+    assert adapter.is_valid_operator_id(0)
+    assert adapter.is_valid_operator_id(2)
+    assert not adapter.is_valid_operator_id(3)
+    assert not adapter.is_valid_operator_id(-1)
+    assert chain.enter_count == 1
+    assert chain.exit_count == 1
+
+
+@pytest.mark.asyncio
+async def test_curated_module_adapter_lists_labeled_node_operator_options_from_cache():
+    chain = _FakeChain()
+    meta_registry = _FakeMetaRegistry({0: "Operator Zero", 1: None, 2: "Operator Two"})
+    module_contract = _FakeModuleContract(node_operator_count=3)
+    adapter = _curated_adapter(module_contract, meta_registry, chain)
+    await adapter.warm_up()
+    options = adapter.node_operator_options()
+    label = adapter.node_operator_label(2)
+    options_again = adapter.node_operator_options()
 
     assert [(option.id, option.label) for option in options] == [
         (0, "#0 - Operator Zero"),
@@ -480,51 +522,120 @@ async def test_curated_module_adapter_lists_labeled_node_operator_options_from_c
     ]
     assert options_again == options
     assert label == "#2 - Operator Two"
-    assert adapter.cached_node_operator_name(2) == "Operator Two"
-    assert adapter.cached_node_operator_name(1) is None
-    assert adapter.cached_node_operator_name(3) is None
+    assert adapter.node_operator_name(2) == "Operator Two"
+    assert adapter.node_operator_name(1) is None
+    assert adapter.node_operator_name(3) is None
     assert meta_registry.functions.metadata_ids == [0, 1, 2]
     assert module_contract.functions.node_operator_count_calls == 1
-    assert chain.enter_count == 2
-    assert chain.exit_count == 2
+    assert chain.enter_count == chain.exit_count == 1
+    assert adapter.operator_snapshot_block == 100
+    assert module_contract.functions.count_call.kwargs == {"block_identifier": 100}
+    assert [call.kwargs for call in meta_registry.functions.calls] == [
+        {"block_identifier": 100}
+    ] * 3
 
 
-@pytest.mark.asyncio
-async def test_curated_module_adapter_uses_label_cache_while_refreshing_operator_count():
-    addresses = _dummy_addresses(ModuleType.CURATED)
-    assert isinstance(addresses, CuratedContractAddresses)
-    module_contract = _FakeModuleContract(node_operator_count=1)
-    meta_registry = _FakeMetaRegistry({0: "Old Name", 1: "New Operator"})
-    adapter = CuratedModuleAdapter(
-        addresses=addresses,
-        contracts=CuratedModuleContracts(
-            module=module_contract,
-            accounting=object(),
-            parameters_registry=object(),
-            fee_distributor=object(),
-            exit_penalties=object(),
-            meta_registry=meta_registry,
-            lido_locator=object(),
-            staking_router=object(),
-            vebo=object(),
-        ),
-        contract_abis=CuratedModuleAdapter.contract_abis_for(addresses),
-        module_ui_url=None,
-        chain=_FakeChain(),
-    )
+async def test_unavailable_name_keeps_operator_selectable_without_rpc_retries():
+    class PartialRegistry(_FakeMetaRegistryFunctions):
+        def getOperatorMetadata(self, node_operator_id):
+            if node_operator_id == 0:
+                raise RuntimeError("unavailable")
+            return super().getOperatorMetadata(node_operator_id)
 
+    chain = _FakeChain()
+    registry = SimpleNamespace(functions=PartialRegistry({1: "One"}))
+    adapter = _curated_adapter(_FakeModuleContract(2), registry, chain)
     await adapter.warm_up()
-    adapter.remember_node_operator_label(0, "New Name")
-    assert adapter.cached_node_operator_name(0) == "New Name"
-    adapter.remember_node_operator_added(1)
+    assert [op.label for op in adapter.node_operator_options()] == ["#0", "#1 - One"]
+    assert adapter.is_valid_operator_id(0)
+    assert adapter.node_operator_label(0) == "#0"
+    assert chain.enter_count == 1
 
-    options = await adapter.node_operator_options()
 
-    assert [(option.id, option.label) for option in options] == [
-        (0, "#0 - New Name"),
-        (1, "#1 - New Operator"),
+async def test_replay_and_new_metadata_update_only_the_current_operator_directory(chain_state):
+    module_contract = _FakeModuleContract(node_operator_count=1)
+    meta_registry = _FakeMetaRegistry({0: "Old Name"})
+    adapter = _curated_adapter(module_contract, meta_registry, _FakeChain())
+    addresses = adapter.curated_addresses
+    sink = AsyncMock()
+    processor = EventProcessor(state=chain_state, module_adapter=adapter, emit_notification=sink)
+    await adapter.warm_up()
+
+    def metadata(block, name, operator=0, index=0):
+        return Event(
+            "OperatorMetadataSet",
+            {"nodeOperatorId": operator, "metadata": {"name": name}},
+            block,
+            HexBytes("0xdeadbeef"),
+            addresses.meta_registry,
+            index,
+            0,
+        )
+
+    added = Event(
+        "NodeOperatorAdded", {"nodeOperatorId": 1}, 101, HexBytes("0x01"), addresses.module, 1, 0
+    )
+    await processor.handle_events([metadata(99, "Historical")])
+    await processor.handle_events([metadata(100, "Same block")])
+    await processor.handle_events([replace(added, block=100)])
+    assert [call.args[0].event for call in sink.await_args_list] == [
+        "OperatorMetadataSet",
+        "OperatorMetadataSet",
     ]
-    assert meta_registry.functions.metadata_ids == [0, 1]
+    assert adapter.node_operator_name(0) == "Old Name"
+    assert not adapter.is_valid_operator_id(1)
+    await processor.handle_events([added])
+    assert adapter.is_valid_operator_id(1)
+    assert adapter.node_operator_label(1) == "#1"
+    await processor.handle_events([metadata(101, "New Operator", operator=1, index=2)])
+    await processor.handle_events([metadata(102, "First")])
+    await processor.handle_events([metadata(102, "New Name", index=2)])
+    await processor.handle_events([metadata(102, "First")])
+    await processor.handle_events([metadata(101, "Older")])
+    assert [opt.label for opt in adapter.node_operator_options()] == [
+        "#0 - New Name",
+        "#1 - New Operator",
+    ]
+    await processor.handle_events([metadata(103, "")])
+    assert adapter.node_operator_label(0) == "#0"
+    assert meta_registry.functions.metadata_ids == [0]
+    assert module_contract.functions.node_operator_count_calls == 1
+
+
+async def test_snapshot_gap_applies_metadata_without_sending_or_buffering(chain_state):
+    adapter = _curated_adapter(_FakeModuleContract(1), _FakeMetaRegistry({0: "Old"}), _FakeChain())
+    await adapter.warm_up()
+    sink = AsyncMock()
+    processor = EventProcessor(state=chain_state, module_adapter=adapter, emit_notification=sink)
+    metadata = Event(
+        "OperatorMetadataSet",
+        {"nodeOperatorId": 0, "metadata": {"name": "Fresh"}},
+        101,
+        HexBytes("0x01"),
+        adapter.curated_addresses.meta_registry,
+        0,
+        0,
+    )
+    deposit = replace(
+        metadata,
+        event="DepositedSigningKeysCountChanged",
+        address=adapter.addresses.module,
+        log_index=1,
+    )
+    keys = replace(deposit, event="TotalSigningKeysCountChanged", log_index=2)
+    fee = replace(
+        deposit,
+        event="ModuleFeeDistributed",
+        address=adapter.addresses.fee_distributor,
+        log_index=3,
+    )
+    await processor.handle_events([metadata, deposit, keys, fee], state_only=True)
+
+    assert adapter.node_operator_name(0) == "Fresh"
+    assert chain_state.processed_block is None
+    assert chain_state.pending_windows == 0
+    assert (await chain_state.digest(DigestGroups.DEPOSITED_SIGNING_KEYS, 101))[0] == ()
+    sink.assert_not_awaited()
 
 
 def test_bot_text_instances_define_common_texts():

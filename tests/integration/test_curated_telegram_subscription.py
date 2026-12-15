@@ -1,4 +1,6 @@
 import os
+from unittest.mock import AsyncMock
+
 import pytest
 
 from sentinel.config import clear_config
@@ -146,18 +148,22 @@ async def _exercise_curated_event(
         await harness.disconnect()
 
 
-async def test_curated_process_blocks_resumed_release(anvil_launcher):
-    await _exercise_curated_event(
-        event_name="Resumed",
-        fork_block=2722011,
-        expected_markdown=(
-            "🎉 *Curated Module is live\\!*\n\n"
-            "Check the [Curated Module UI](https://lido.fi) "
-            "for operator workflows and current module details\\.\n\n"
-            "[Transaction](https://etherscan.io/tx/0xdeadbeef)"
-        ),
-        anvil_launcher=anvil_launcher,
-    )
+async def test_curated_replays_resumed_without_notification(anvil_launcher):
+    block = 2722011
+    anvil = await anvil_launcher(block)
+    harness = await build_subscription(anvil.ws_url, anvil.http_url)
+    try:
+        observer = AsyncMock()
+        harness.raw_subscription.add_event_consumer(observer)
+        await harness.replay_blocks(block - 1, block)
+        assert any(
+            event.event == "Resumed" and event.address.lower() == CURATED_HOODI_MODULE.lower()
+            for batch in observer.handle_events.await_args_list
+            for event in batch.args[0]
+        )
+        assert all(event.event != "Resumed" for event, _ in harness.processed_events)
+    finally:
+        await harness.disconnect()
 
 
 async def test_curated_process_blocks_bond_deposited_eth(anvil_launcher):

@@ -3,18 +3,17 @@ from unittest.mock import AsyncMock
 
 import pytest
 from prometheus_client import CollectorRegistry, generate_latest
-from telegram.error import Forbidden
-
 from sentinel.alertmanager import AlertStatus, OperatorAlert
+from sentinel.app.chats import Subscriptions
 from sentinel.metrics.registry import AppMetrics
 from sentinel.services.alertmanager import AlertmanagerDeliveryService
-
+from telegram.error import Forbidden
 
 ALERT = OperatorAlert(1, 3, "42", "MissedDuties", AlertStatus.FIRING, "Missed duties", "")
 
 
 async def test_queue_age_survives_restart_and_source_revocation(
-    tmp_path, monkeypatch, database_factory, module_adapter_factory, chat_migrations_factory
+    tmp_path, monkeypatch, database_factory, module_adapter_factory
 ):
     now = [100.0]
     monkeypatch.setattr("sentinel.metrics.alertmanager.time.time", lambda: now[0])
@@ -22,15 +21,14 @@ async def test_queue_age_survives_restart_and_source_revocation(
     registry = CollectorRegistry()
     metrics = AppMetrics(registry).alertmanager
     database = await database_factory(path)
+    await Subscriptions(database).follow(100, "private", ["42"])
     try:
         service = AlertmanagerDeliveryService(
-            chat_migrations=chat_migrations_factory(database),
             chain_id=1,
             module_adapter=module_adapter_factory(),
             database=database,
             metrics=metrics,
             source_ids=frozenset({"evm", "other"}),
-            resolve_chats=lambda _: {100},
             send_message=AsyncMock(),
             clock=lambda: now[0],
         )
@@ -50,13 +48,11 @@ async def test_queue_age_survives_restart_and_source_revocation(
     database = await database_factory(path)
     try:
         service = AlertmanagerDeliveryService(
-            chat_migrations=chat_migrations_factory(database),
             chain_id=1,
             module_adapter=module_adapter_factory(),
             database=database,
             metrics=AppMetrics(registry).alertmanager,
             source_ids=frozenset({"evm"}),
-            resolve_chats=lambda _: {100},
             send_message=AsyncMock(),
             clock=lambda: now[0],
         )
@@ -107,26 +103,24 @@ async def test_queue_age_survives_restart_and_source_revocation(
 
 @pytest.mark.parametrize("unsubscribed", [False, True])
 async def test_dropped_deliveries_are_counted_and_clear_queue(
-    tmp_path, unsubscribed, database_factory, module_adapter_factory, chat_migrations_factory
+    tmp_path, unsubscribed, database_factory, module_adapter_factory
 ):
     registry = CollectorRegistry()
     database = await database_factory()
-    chats = {100}
+    await Subscriptions(database).follow(100, "private", ["42"])
     sender = AsyncMock(side_effect=Forbidden("blocked"))
     try:
         service = AlertmanagerDeliveryService(
-            chat_migrations=chat_migrations_factory(database),
             chain_id=1,
             module_adapter=module_adapter_factory(),
             database=database,
             metrics=AppMetrics(registry).alertmanager,
             source_ids=frozenset({"evm"}),
-            resolve_chats=lambda _: chats,
             send_message=sender,
         )
         await service.submit("evm", "batch", (ALERT,))
         if unsubscribed:
-            chats.clear()
+            await Subscriptions(database).unfollow(100, ["42"])
         assert await service.deliver_one() is True
         await service.refresh_queue_metrics()
         assert (
@@ -150,22 +144,21 @@ async def test_dropped_deliveries_are_counted_and_clear_queue(
 
 @pytest.mark.parametrize("after_delivery", [False, True])
 async def test_idle_worker_recovers_metrics_after_transient_read_failure(
-    database_factory, module_adapter_factory, chat_migrations_factory, monkeypatch, after_delivery
+    database_factory, module_adapter_factory, monkeypatch, after_delivery
 ):
-    from sqlalchemy.exc import OperationalError
     from sentinel.app.alertmanager_storage import AlertmanagerOutbox
+    from sqlalchemy.exc import OperationalError
 
     database = await database_factory()
+    await Subscriptions(database).follow(100, "private", ["42"])
     registry = CollectorRegistry()
     sender = AsyncMock()
     service = AlertmanagerDeliveryService(
         database=database,
-        chat_migrations=chat_migrations_factory(database),
         chain_id=1,
         module_adapter=module_adapter_factory(),
         metrics=AppMetrics(registry).alertmanager,
         source_ids=frozenset({"evm"}),
-        resolve_chats=lambda _: {100},
         send_message=sender,
     )
     if after_delivery:
@@ -226,21 +219,22 @@ async def test_idle_worker_recovers_metrics_after_transient_read_failure(
 
 
 async def test_worker_coalesces_queue_metric_refreshes_across_deliveries(
-    database_factory, module_adapter_factory, chat_migrations_factory, monkeypatch
+    database_factory, module_adapter_factory, monkeypatch
 ):
     from sentinel.app.alertmanager_storage import AlertmanagerOutbox
 
     database = await database_factory()
+    await Subscriptions(database).follow(100, "private", ["42"])
     registry = CollectorRegistry()
     sender = AsyncMock()
+    for chat in [200, 300]:
+        await Subscriptions(database).follow(chat, "private", ["42"])
     service = AlertmanagerDeliveryService(
         database=database,
-        chat_migrations=chat_migrations_factory(database),
         chain_id=1,
         module_adapter=module_adapter_factory(),
         metrics=AppMetrics(registry).alertmanager,
         source_ids=frozenset({"evm"}),
-        resolve_chats=lambda _: {100, 200, 300},
         send_message=sender,
     )
     original = AlertmanagerOutbox.queue_state

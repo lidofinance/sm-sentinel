@@ -1,523 +1,230 @@
-from datetime import UTC, datetime
+import asyncio
+from dataclasses import replace
+from types import SimpleNamespace
+from unittest.mock import AsyncMock
 
-from hexbytes import HexBytes
 import pytest
-
-from sentinel.app.storage import (
-    BlockState,
-    BotStorage,
-    BotStorageCache,
-    ChatIdSet,
-    ChatStorage,
-    NodeOperatorChats,
-    NodeOperatorSubscriptions,
-    RuntimeIdentity,
-    RuntimeIdentityMismatch,
-    ensure_int_set,
-    normalise_node_operator_ids,
-    normalise_node_operator_map,
-)
-from sentinel.module_types import ModuleType
-from sentinel.models import Event
-from sentinel.modules.aggregation import AggregationKey, AggregationWindow
+from hexbytes import HexBytes
+from sentinel.app.chain_state import BufferedEvent, ChainState
+from sentinel.app.chats import Subscriptions
+from sentinel.app.database_models import ChatRow
+from sentinel.app.telegram_adapters import send_to_chats
+from sentinel.models import Block, Event, EventHandler
+from sentinel.modules.aggregation import AggregationGroups, NodeOperatorEventAggregator
+from sentinel.services.aggregation import EventProcessor
 from sentinel.services.digest import DigestGroups
+from sqlalchemy import event as sql_event
+from sqlalchemy import text
+from sqlalchemy.exc import IntegrityError
+from telegram.error import ChatMigrated
+from web3.datastructures import AttributeDict
 
 
-# _ensure_int_set
-
-
-def test_ensure_int_set_none_returns_empty():
-    assert ensure_int_set(None) == set()
-
-
-def test_ensure_int_set_preserves_int_set():
-    values = {1, 2, 3}
-    assert ensure_int_set(values) is values
-
-
-def test_ensure_int_set_casts_iterable_values():
-    result = ensure_int_set(["1", 2, 3.0])
-    assert result == {1, 2, 3}
-
-
-def test_ensure_int_set_logs_on_unhashable_iterable(caplog):
-    caplog.set_level("WARNING")
-    # object without iteration support triggers the defensive branch
-    result = ensure_int_set(5)  # type: ignore[arg-type]
-    assert result == set()
-    assert "Ignoring malformed chat id container" in caplog.text
-
-
-def test_ensure_int_set_skips_non_convertible_items(caplog):
-    caplog.set_level("WARNING")
-    result = ensure_int_set(["1", "bad"])  # type: ignore[list-item]
-    assert result == {1}
-    assert "Skipping non-integer chat id" in caplog.text
-
-
-# _normalise_node_operator_map
-
-
-def test_normalise_node_operator_map_basic_conversion():
-    mapping = {"no": ["1", 2], 2: {3}}
-    result = normalise_node_operator_map(mapping)
-    assert result == {"no": {1, 2}, "2": {3}}
-
-
-def test_normalise_node_operator_map_handles_invalid_mapping(caplog):
-    caplog.set_level("WARNING")
-    result = normalise_node_operator_map([1, 2])  # type: ignore[arg-type]
-    assert result == {}
-    assert "Ignoring malformed node operator mapping" in caplog.text
-
-
-# _normalise_node_operator_ids
-
-
-def test_normalise_node_operator_ids_filters_none():
-    result = normalise_node_operator_ids(["1", 2, None])
-    assert result == {"1", "2"}
-
-
-def test_normalise_node_operator_ids_logs_on_invalid_iterable(caplog):
-    caplog.set_level("WARNING")
-    result = normalise_node_operator_ids(1)  # type: ignore[arg-type]
-    assert result == set()
-    assert "Ignoring malformed node operator list" in caplog.text
-
-
-# BlockState
-
-
-def test_runtime_identity_binds_legacy_storage():
-    bot_data = {"block": 123}
-    identity = RuntimeIdentity(
-        chain_id=1,
-        module_address="0x1234",
-        module_type=ModuleType.COMMUNITY,
+async def test_distinct_routes_and_breakdown_exclude_inactive_and_unsubscribed_chats(subscriptions):
+    await subscriptions.follow(1, "private", ["010"])
+    await subscriptions.follow(2, "supergroup", ["10", "20"])
+    await subscriptions.membership(3, "private", True)
+    await subscriptions.follow(4, "channel", ["20"])
+    await subscriptions.membership(4, "channel", False)
+    assert await subscriptions.targets() == {1, 2}
+    assert await subscriptions.targets(["10", "20"]) == {1, 2}
+    assert await subscriptions.by_operator(["010", "20", "30"]) == {"10": {1, 2}, "20": {2}}
+    assert await subscriptions.targets([]) == set()
+    assert await subscriptions.targets(["020"]) == {2}
+    assert await subscriptions.counts() == (
+        2,
+        {
+            "10": {"private": 1, "group": 1, "channel": 0, "total": 2},
+            "20": {"private": 0, "group": 1, "channel": 0, "total": 1},
+        },
     )
 
-    assert identity.bind(bot_data) is True
-    assert bot_data["runtime_identity"] == {
-        "schema_version": 1,
-        "chain_id": 1,
-        "module_address": "0x1234",
-        "module_type": ModuleType.COMMUNITY.value,
-    }
 
-
-def test_runtime_identity_accepts_matching_storage():
-    identity = RuntimeIdentity(
-        chain_id=1,
-        module_address="0x1234",
-        module_type=ModuleType.COMMUNITY,
-    )
-    bot_data = {"runtime_identity": identity.to_dict(), "block": 123}
-
-    assert identity.bind(bot_data) is False
-    assert bot_data["block"] == 123
-
-
-@pytest.mark.parametrize(
-    "current_identity",
-    [
-        RuntimeIdentity(
-            chain_id=560_048,
-            module_address="0x1234",
-            module_type=ModuleType.COMMUNITY,
-        ),
-        RuntimeIdentity(
-            chain_id=1,
-            module_address="0x5678",
-            module_type=ModuleType.COMMUNITY,
-        ),
-        RuntimeIdentity(
-            chain_id=1,
-            module_address="0x1234",
-            module_type=ModuleType.CURATED,
-        ),
-    ],
-)
-def test_runtime_identity_rejects_storage_from_another_runtime(
-    current_identity: RuntimeIdentity,
+async def test_batch_is_atomic_and_immediately_visible_to_another_connection(
+    database, database_factory, subscriptions
 ):
-    persisted_identity = RuntimeIdentity(
-        chain_id=1,
-        module_address="0x1234",
-        module_type=ModuleType.COMMUNITY,
-    )
-    bot_data = {"runtime_identity": persisted_identity.to_dict(), "block": 25_600_000}
-
-    with pytest.raises(RuntimeIdentityMismatch, match="does not match configured runtime"):
-        current_identity.bind(bot_data)
-
-    assert bot_data["block"] == 25_600_000
-
-
-def test_runtime_identity_rejects_partial_manifest():
-    identity = RuntimeIdentity(
-        chain_id=1,
-        module_address="0x1234",
-        module_type=ModuleType.COMMUNITY,
-    )
-    bot_data = {"runtime_identity": {"chain_id": 1}}
-
-    with pytest.raises(RuntimeError, match="Persisted runtime identity is malformed"):
-        identity.bind(bot_data)
-
-
-# BlockState
-
-
-def test_block_state_defaults_and_updates():
-    bot_data: dict[str, object] = {}
-    state = BlockState(bot_data)
-
-    assert state.value == 0
-
-    state.update(42)
-    assert state.value == 42
-    assert bot_data["block"] == 42
-
-    bot_data_with_existing = {"block": "7"}
-    state_existing = BlockState(bot_data_with_existing)
-    assert state_existing.value == 7
-
-
-# ChatIdSet
-
-
-def test_chat_id_set_normalisation_and_mutations():
-    bot_data: dict[str, object] = {"user_ids": {"1", 2, 3.0}}
-    chat_ids = ChatIdSet(bot_data, "user_ids")
-
-    assert chat_ids.all() == {1, 2, 3}
-
-    chat_ids.add("4")
-    assert chat_ids.contains(4)
-
-    chat_ids.remove(2)
-    assert not chat_ids.contains(2)
-
-    snapshot = chat_ids.all()
-    snapshot.add(99)
-    assert 99 not in chat_ids.all()
-
-
-def test_chat_id_set_migrate_chat_id_replaces_existing():
-    bot_data: dict[str, object] = {"group_ids": {100}}
-    chat_ids = ChatIdSet(bot_data, "group_ids")
-
-    assert chat_ids.migrate_chat_id(100, 200) is True
-    assert chat_ids.contains(200)
-    assert not chat_ids.contains(100)
-
-
-def test_chat_id_set_migrate_chat_id_noop_when_missing():
-    bot_data: dict[str, object] = {"group_ids": {100}}
-    chat_ids = ChatIdSet(bot_data, "group_ids")
-
-    assert chat_ids.migrate_chat_id(999, 200) is False
-    assert chat_ids.contains(100)
-
-
-# NodeOperatorChats
-
-
-def test_node_operator_chats_initial_normalisation():
-    initial_mapping = {"1": ["10", 11], "empty": []}
-    bot_data = {"no_ids_to_chats": initial_mapping}
-
-    chats = NodeOperatorChats(bot_data)
-
-    assert chats.ids() == {"1", "empty"}
-    assert chats.chats_for("1") == {10, 11}
-    assert chats.chats_for("empty") == set()
-
-
-def test_restored_operator_aliases_merge_subscriptions_and_survive_reopening():
-    bot_data = {
-        "user_ids": {100, 200, 300},
-        "no_ids_to_chats": {"00042": {100}, "٤٢": {200}, 42: {300}, "42": set()},
-    }
-    chat_data = {"node_operators": {"00042", "٤٢", 42}}
-    for _ in range(2):
-        storage = BotStorage(bot_data)
-        subscriptions = ChatStorage(chat_data).node_operators
-        assert storage.resolve_target_chats({"42"}) == {100, 200, 300}
-        assert subscriptions.ids() == {"42"}
-        assert storage.node_operator_chats.ids() == {"42"}
-
-    assert subscriptions.unfollow("٠٤٢")
-    storage.node_operator_chats.unsubscribe("042", 100)
-    assert storage.resolve_target_chats({"42"}) == {200, 300}
-    subscriptions.follow("٠٤٢")
-    storage.node_operator_chats.subscribe("042", 100)
-    assert subscriptions.ids() == {"42"}
-    assert storage.resolve_target_chats({"42"}) == {100, 200, 300}
-
-
-def test_node_operator_chats_subscribe_unsubscribe_preserve_keys():
-    bot_data: dict[str, object] = {}
-    chats = NodeOperatorChats(bot_data)
-
-    chats.subscribe("alpha", 100)
-    chats.subscribe("alpha", "200")
-    assert chats.chats_for("alpha") == {100, 200}
-
-    chats.unsubscribe("alpha", 100)
-    assert chats.chats_for("alpha") == {200}
-
-    chats.unsubscribe("alpha", 200)
-    assert chats.ids() == {"alpha"}
-    assert chats.chats_for("alpha") == set()
-
-
-def test_node_operator_chats_migrate_chat_id_updates_all_mappings():
-    bot_data: dict[str, object] = {}
-    chats = NodeOperatorChats(bot_data)
-    chats.subscribe("alpha", 100)
-    chats.subscribe("beta", 200)
-    chats.subscribe("beta", 100)
-
-    updated = chats.migrate_chat_id(100, 300)
-
-    assert updated == 2
-    assert chats.chats_for("alpha") == {300}
-    assert chats.chats_for("beta") == {200, 300}
-
-
-def test_node_operator_chats_resolve_targets_filters_non_actual():
-    bot_data: dict[str, object] = {}
-    chats = NodeOperatorChats(bot_data)
-    chats.subscribe("alpha", 100)
-    chats.subscribe("alpha", 300)
-    chats.subscribe("beta", 200)
-
-    result = chats.resolve_targets(["alpha", "beta"], actual_chat_ids=[100, 200])
-    assert result == {100, 200}
-
-
-def test_node_operator_chats_subscription_counts_breakdown():
-    bot_data: dict[str, object] = {}
-    chats = NodeOperatorChats(bot_data)
-    chats.subscribe("alpha", 100)
-    chats.subscribe("alpha", 300)
-    chats.subscribe("beta", 200)
-    chats.subscribe("beta", 400)
-
-    counts = chats.subscription_counts(
-        actual_chat_ids=[100, 200, 300],
-        user_ids=[100],
-        group_ids=[200],
-        channel_ids=[300],
-    )
-
-    assert counts == {
-        "alpha": {"total": 2, "users": 1, "groups": 0, "channels": 1},
-        "beta": {"total": 1, "users": 0, "groups": 1, "channels": 0},
-    }
-
-
-# BotStorage
-
-
-def test_bot_storage_wrappers_use_underlying_helpers():
-    bot_data: dict[str, object] = {}
-    storage = BotStorage(bot_data)
-
-    storage.users.add(100)
-    storage.groups.add(200)
-    storage.channels.add(300)
-
-    storage.node_operator_chats.subscribe("alpha", 100)
-    storage.node_operator_chats.subscribe("alpha", 400)
-    storage.node_operator_chats.subscribe("beta", 200)
-
-    assert storage.actual_chat_ids() == {100, 200, 300}
-    assert storage.resolve_target_chats(["alpha"]) == {100}
-
-    assert storage.subscription_counts() == {
-        "alpha": {"total": 1, "users": 1, "groups": 0, "channels": 0},
-        "beta": {"total": 1, "users": 0, "groups": 1, "channels": 0},
-    }
-
-
-def test_bot_storage_cache_rebinds_even_when_replacement_has_equal_contents():
-    cache = BotStorageCache()
-    original = {}
-    first = cache.get(original)
-    assert cache.get(original) is first
-
-    restored = original.copy()
-    current = cache.get(restored)
-    current.block.update(42)
-    assert restored["block"] == 42
-    assert original["block"] == 0
-    assert cache.get(restored) is current
-
-
-def test_bot_storage_migrate_chat_id_updates_chat_sets_and_targets():
-    bot_data: dict[str, object] = {
-        "group_ids": {200},
-        "no_ids_to_chats": {"42": {200}, "empty": set()},
-    }
-    storage = BotStorage(bot_data)
-
-    storage.migrate_chat_id(200, 300)
-
-    assert storage.groups.contains(300)
-    assert not storage.groups.contains(200)
-    assert storage.node_operator_chats.chats_for("42") == {300}
-    assert storage.node_operator_chats.ids() == {"42", "empty"}
-
-
-# AggregationWindowStore
-
-
-def test_aggregation_window_store_persists_plain_records_and_restores_pending():
-    bot_data: dict[str, object] = {}
-    storage = BotStorage(bot_data)
-    window = AggregationWindow(
-        group="total_signing_key_counts",
-        aggregation_key=AggregationKey(kind="node_operator", value="42"),
-        start_block=100,
-        end_block=102,
-        event_names=frozenset({"A", "B"}),
-    )
-
-    storage.aggregation_windows.upsert_pending(window)
-
-    assert bot_data["aggregation_windows"] == {
-        '["total_signing_key_counts","node_operator","42",100,102]': {
-            "group": "total_signing_key_counts",
-            "aggregation_key": {"kind": "node_operator", "value": "42"},
-            "start_block": 100,
-            "end_block": 102,
-            "event_names": ["A", "B"],
-            "events": [],
-        }
-    }
-    assert BotStorage(bot_data).aggregation_windows.pending() == [window]
-    assert (
-        storage.aggregation_windows.pending_for(
-            "total_signing_key_counts",
-            window.aggregation_key,
-            101,
+    reader = Subscriptions(await database_factory())
+    huge = str(2**256 - 1)
+    await subscriptions.follow(1, "private", ["０", "0", "00", "٠٢", "2", huge])
+    assert await reader.following(1) == {"0", "2", huge}
+    assert await reader.unfollow(1, ["02", "3", "nondecimal"]) == ["3", "nondecimal"]
+    assert await subscriptions.following(1) == {"0", "2", huge}
+    assert await subscriptions.unfollow(1, ["02", "2", huge]) == []
+    await database.close()
+    await database.open(123)
+    assert await subscriptions.following(1) == {"0"}
+    assert await subscriptions.targets([huge]) == set()
+
+
+async def test_subscription_batch_failure_rolls_back_membership_too(database, subscriptions):
+    async with database.transaction() as session:
+        await session.execute(
+            text("""CREATE TRIGGER reject_op BEFORE INSERT ON subscriptions
+            WHEN NEW.operator_id='9' BEGIN SELECT RAISE(ABORT,'aborted'); END""")
         )
-        == window
+    with pytest.raises(IntegrityError):
+        await subscriptions.follow(12, "group", ["1", "9", "2"])
+    assert await subscriptions.following(12) == set()
+    async with database.session() as session:
+        assert await session.get(ChatRow, 12) is None
+
+
+async def test_large_batch_and_routing_use_bounded_sql(database, subscriptions):
+    calls = []
+    sql_event.listen(
+        database.engine.sync_engine, "before_cursor_execute", lambda *args: calls.append(args[2])
+    )
+    operators = [str(n) for n in range(2200)]
+    await subscriptions.follow(1, "private", operators)
+    assert len(calls) <= 5
+    calls.clear()
+    assert await subscriptions.targets(operators) == {1}
+    assert len(calls) <= 4
+    assert await subscriptions.unfollow(1, operators) == []
+    assert await subscriptions.following(1) == set()
+
+
+async def test_concurrent_follows_do_not_overwrite_one_another(subscriptions):
+    await asyncio.gather(*(subscriptions.follow(42, "private", [str(i)]) for i in range(8)))
+    assert await subscriptions.following(42) == {str(i) for i in range(8)}
+
+
+@pytest.mark.parametrize("targets", [{-100}, {-100, -200}])
+async def test_send_retries_migration_once_without_duplicate_recipient(subscriptions, targets):
+    await subscriptions.follow(-100, "group", ["42"])
+
+    async def send(chat):
+        if chat == -100:
+            raise ChatMigrated(-200)
+
+    sender = AsyncMock(side_effect=send)
+    assert await send_to_chats(subscriptions, targets, sender) == (1, 0)
+    assert [c.args for c in sender.await_args_list].count((-200,)) == 1
+    assert await subscriptions.targets() == {-200}
+
+
+@pytest.fixture
+def chain_event():
+    return Event(
+        "Deposit",
+        {
+            "number": 2**256 - 1,
+            "nested": AttributeDict({"bytes": b"\x00\x01", "hex": HexBytes("0xff")}),
+            "sequence": ([1, "test"], ["bytes", "ff"], [], ()),
+        },
+        1,
+        HexBytes("0x0123"),
+        "0x" + "01" * 20,
+        3,
+        0,
     )
 
 
-def test_aggregation_window_store_discards_completed_record():
-    bot_data: dict[str, object] = {}
-    store = BotStorage(bot_data).aggregation_windows
-    window = AggregationWindow(
-        group="total_signing_key_counts",
-        aggregation_key=AggregationKey(kind="node_operator", value="1"),
-        start_block=100,
-        end_block=100,
-        event_names=frozenset({"A"}),
+async def test_typed_event_roundtrip_and_replay_are_scoped_per_buffer(
+    chain_state, database, chain_event
+):
+    for name in ("a", "b", "a"):
+        await chain_state.append([BufferedEvent(chain_event, name)])
+    await database.close()
+    await database.open(123)
+    for name in ("a", "b"):
+        (restored,), _ = await chain_state.digest(name, 1)
+        assert restored == chain_event
+        assert type(restored.args["nested"]["bytes"]) is bytes
+        assert type(restored.args["nested"]["hex"]) is HexBytes
+
+
+async def test_mixed_digest_and_window_replay_uses_one_bulk_insert(
+    chain_state, database, chain_event
+):
+    aggregator = NodeOperatorEventAggregator(
+        AggregationGroups.VALIDATOR_WITHDRAWALS, frozenset({"Deposit"})
     )
-
-    store.upsert_pending(window)
-    store.discard(window)
-
-    assert store.pending() == []
-    assert bot_data["aggregation_windows"] == {}
-
-
-def test_aggregation_window_store_drops_legacy_records():
-    bot_data = {
-        "aggregation_windows": {
-            "deposits:100:200": {
-                "group": "deposits",
-                "start_block": 100,
-                "end_block": 200,
-                "event_names": ["DepositedSigningKeysCountChanged"],
-                "status": "pending",
-            }
-        }
-    }
-
-    store = BotStorage(bot_data).aggregation_windows
-
-    assert store.pending() == []
-    assert bot_data["aggregation_windows"] == {}
-
-
-def test_digest_store_persists_and_deduplicates_events():
-    bot_data: dict[str, object] = {}
-    store = BotStorage(bot_data).digests
-    event = Event(
-        event="DepositedSigningKeysCountChanged",
-        args={"nodeOperatorId": 42, "depositedKeysCount": 3},
-        block=123,
-        tx=HexBytes("0xdeadbeef"),
-        address="0x0000000000000000000000000000000000000000",
-        log_index=1,
-        transaction_index=0,
+    events = [replace(chain_event, args={"nodeOperatorId": 7}, log_index=n) for n in range(500)]
+    batch = [
+        BufferedEvent(event, "daily")
+        if i % 2
+        else BufferedEvent(event, aggregator.group.name, aggregator.window_for(event))
+        for i, event in enumerate(events)
+    ]
+    calls = []
+    sql_event.listen(
+        database.engine.sync_engine, "before_cursor_execute", lambda *args: calls.append(args[2])
     )
-
-    store.append(DigestGroups.DEPOSITED_SIGNING_KEYS, event)
-    store.append(DigestGroups.DEPOSITED_SIGNING_KEYS, event)
-
-    assert BotStorage(bot_data).digests.events(DigestGroups.DEPOSITED_SIGNING_KEYS) == (event,)
-    assert bot_data["digests"] == {DigestGroups.DEPOSITED_SIGNING_KEYS: [event.to_dict()]}
-
-
-def test_scheduled_job_store_persists_completed_boundary():
-    bot_data: dict[str, object] = {}
-    store = BotStorage(bot_data).scheduled_jobs
-    scheduled_for = datetime(2026, 8, 8, 9, 0, tzinfo=UTC)
-
-    store.mark_completed("deposit_digest", scheduled_for)
-
-    assert bot_data["scheduled_jobs"] == {
-        "deposit_digest": {"completed_for": "2026-08-08T09:00:00+00:00"}
-    }
-    assert BotStorage(bot_data).scheduled_jobs.completed_for("deposit_digest") == scheduled_for
+    await chain_state.append(batch)
+    assert sum("INSERT INTO pending_events" in statement for statement in calls) == 1
+    assert (await chain_state.digest("daily", 1))[0] == tuple(events[1::2])
+    ((window, _),) = await chain_state.ready_windows(5)
+    assert window.events == tuple(events[::2])
 
 
-def test_scheduled_job_store_ignores_malformed_records():
-    bot_data = {
-        "scheduled_jobs": {
-            "deposit_digest": {"completed_for": "not-a-datetime"},
-        }
-    }
+async def test_failed_window_handoff_survives_restart_and_keeps_checkpoint(
+    chain_state, database, chain_event
+):
+    await chain_state.checkpoint(0)
+    aggregator = NodeOperatorEventAggregator(
+        AggregationGroups.VALIDATOR_WITHDRAWALS, frozenset({"Deposit"})
+    )
+    sink = AsyncMock(side_effect=RuntimeError("handoff"))
+    adapter = SimpleNamespace(
+        event_handlers={
+            "Deposit": EventHandler(
+                "Deposit", notification=AsyncMock(), aggregation_group=aggregator.group
+            )
+        },
+        event_aggregators=lambda: (aggregator,),
+    )
+    service = EventProcessor(
+        state=chain_state,
+        emit_notification=sink,
+        module_adapter=adapter,
+    )
+    events = [
+        replace(chain_event, args={"nodeOperatorId": 1}, block=n, log_index=n) for n in [1, 4, 5, 6]
+    ]
+    for batch in (events[:2], events[1:], events):
+        await service.handle_events(batch)
+    assert chain_state.pending_windows == 2
+    with pytest.raises(RuntimeError, match="handoff"):
+        await service.handle_block(Block(5))
+    await database.close()
+    await database.open(123)
+    state = ChainState(database)
+    await state.load()
+    assert (state.processed_block, state.pending_windows) == (0, 2)
+    sink.side_effect = None
+    await EventProcessor(
+        state=state,
+        emit_notification=sink,
+        module_adapter=adapter,
+    ).handle_block(Block(5))
+    assert sink.await_args.args[0].source_events == tuple(events[:3])
+    assert (state.processed_block, state.pending_windows) == (5, 1)
+    assert (await state.ready_windows(10))[0][0].events == (events[3],)
 
-    store = BotStorage(bot_data).scheduled_jobs
 
-    assert store.completed_for("deposit_digest") is None
-    assert bot_data["scheduled_jobs"] == {}
+async def test_digest_deletion_and_job_marker_rollback_together(chain_state, database, chain_event):
+    from datetime import UTC, datetime
 
-
-# NodeOperatorSubscriptions
-
-
-def test_node_operator_subscriptions_follow_and_unfollow():
-    chat_data: dict[str, object] = {"node_operators": ["1", 2, None]}
-    subscriptions = NodeOperatorSubscriptions(chat_data)
-
-    assert subscriptions.ids() == {"1", "2"}
-
-    subscriptions.follow(3)
-    assert subscriptions.ids() == {"1", "2", "3"}
-
-    assert subscriptions.unfollow("2") is True
-    assert subscriptions.unfollow("missing") is False
-    assert subscriptions.ids() == {"1", "3"}
-
-
-# ChatStorage
-
-
-def test_chat_storage_exposes_node_operator_helper():
-    chat_data: dict[str, object] = {}
-    storage = ChatStorage(chat_data)
-
-    helper = storage.node_operators
-    helper.follow("alpha")
-
-    assert storage.node_operators is helper
-    assert chat_data["node_operators"] == {"alpha"}
+    due = datetime(2026, 1, 1, tzinfo=UTC)
+    name = DigestGroups.DEPOSITED_SIGNING_KEYS
+    processor = EventProcessor(
+        state=chain_state,
+        emit_notification=AsyncMock(),
+        module_adapter=SimpleNamespace(
+            event_handlers={
+                "Deposit": EventHandler("Deposit", notification=AsyncMock(), digest_name=name)
+            },
+            event_aggregators=tuple,
+        ),
+    )
+    await processor.handle_events([chain_event])
+    async with database.transaction() as session:
+        await session.execute(
+            text("""CREATE TRIGGER fail_job BEFORE UPDATE ON chain_state
+            BEGIN SELECT RAISE(ABORT,'failed'); END""")
+        )
+    with pytest.raises(IntegrityError):
+        await processor.flush_digest(name, 1, due)
+    assert await chain_state.digest_due(name, due)
+    assert (await chain_state.digest(name, 1))[0] == (chain_event,)

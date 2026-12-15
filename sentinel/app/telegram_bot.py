@@ -38,6 +38,9 @@ class SentinelBot(ExtBot):
             return ()
         return content.split(MessageLimit.MAX_TEXT_LENGTH)
 
+    def markdown_part_count(self, text: str) -> int:
+        return len(self._text_parts(text, ParseMode.MARKDOWN_V2, None)) or 1
+
     async def send_message(
         self,
         chat_id: int | str,

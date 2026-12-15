@@ -1,15 +1,13 @@
 from types import SimpleNamespace
-from unittest.mock import AsyncMock, Mock, call
+from unittest.mock import AsyncMock, call
 
 import pytest
-from telegram import Bot, Update
-from telegram.ext import MessageHandler
-
 from sentinel.handlers import build_conversation_handler
 from sentinel.handlers.admin import broadcast as broadcast_handlers
 from sentinel.handlers.admin.broadcast import BroadcastSession
 from sentinel.handlers.state import Callback, States
-
+from telegram import Bot, Update
+from telegram.ext import MessageHandler
 
 PROMPT_CHAT_ID = 100
 PROMPT_MESSAGE_ID = 200
@@ -34,7 +32,9 @@ def _context():
         BUTTON_SEND_BROADCAST="Send broadcast",
     )
     return SimpleNamespace(
-        runtime=SimpleNamespace(module_adapter=SimpleNamespace(texts=texts)),
+        runtime=SimpleNamespace(
+            config=SimpleNamespace(dry_run=False), module_adapter=SimpleNamespace(texts=texts)
+        ),
         user_data={
             BroadcastSession.PROMPT_CHAT_ID_KEY: PROMPT_CHAT_ID,
             BroadcastSession.PROMPT_MESSAGE_ID_KEY: PROMPT_MESSAGE_ID,
@@ -46,7 +46,6 @@ def _context():
             copy_message=AsyncMock(),
             delete_message=AsyncMock(),
         ),
-        bot_storage=object(),
     )
 
 
@@ -111,16 +110,14 @@ async def test_stale_selected_confirmation_does_not_send_or_mutate_current_sessi
 
 
 @pytest.mark.asyncio
-async def test_selected_confirmation_consumes_preview_before_sending(monkeypatch):
+@pytest.mark.parametrize("dry_run", [False, True])
+async def test_selected_confirmation_consumes_preview_before_sending(subscriptions, dry_run):
     context = _context()
+    context.runtime.config.dry_run = dry_run
     update = _callback_update(301)
-    resolve_targets = Mock(return_value={500, 501})
-    monkeypatch.setattr(
-        broadcast_handlers,
-        "resolve_target_chats_for_node_operators",
-        resolve_targets,
-    )
-
+    context.runtime.subscriptions = subscriptions
+    for chat, op in [(500, "99"), (501, "99"), (502, "9")]:
+        await subscriptions.follow(chat, "private", [op])
     state = await broadcast_handlers.broadcast_selected_confirm.__wrapped__(update, context)
     repeated_state = await broadcast_handlers.broadcast_selected_confirm.__wrapped__(
         update,
@@ -129,7 +126,6 @@ async def test_selected_confirmation_consumes_preview_before_sending(monkeypatch
 
     assert state == States.ADMIN_BROADCAST_MESSAGE_SELECTED
     assert repeated_state == States.ADMIN_BROADCAST_MESSAGE_SELECTED
-    resolve_targets.assert_called_once_with(context.bot_storage, frozenset({"99"}))
     assert context.bot.copy_message.await_args_list == [
         call(chat_id=500, from_chat_id=PROMPT_CHAT_ID, message_id=301),
         call(chat_id=501, from_chat_id=PROMPT_CHAT_ID, message_id=301),
@@ -148,20 +144,22 @@ async def test_selected_confirmation_consumes_preview_before_sending(monkeypatch
 
 
 @pytest.mark.asyncio
-async def test_all_confirmation_is_bound_to_its_preview():
+@pytest.mark.parametrize("dry_run", [False, True])
+async def test_all_confirmation_is_bound_to_its_preview(dry_run, subscriptions):
     context = _context()
+    context.runtime.config.dry_run = dry_run
     context.user_data[BroadcastSession.PREVIEW_MESSAGE_ID_KEY] = 401
-    context.bot_storage = SimpleNamespace(
-        node_operator_chats=SimpleNamespace(ids=Mock(return_value={"1", "2"})),
-        resolve_target_chats=Mock(return_value={600}),
-    )
+    context.runtime.subscriptions = subscriptions
+    await subscriptions.follow(600, "private", ["1", "2"])
+    await subscriptions.follow(601, "private", ["1"])
+    await subscriptions.membership(601, "private", False)
+    await subscriptions.membership(602, "private", True)
     update = _callback_update(401)
     update.callback_query.data = "10:401"
 
     state = await broadcast_handlers.broadcast_all_confirm.__wrapped__(update, context)
 
     assert state == States.ADMIN_BROADCAST_MESSAGE_ALL
-    context.bot_storage.resolve_target_chats.assert_called_once_with({"1", "2"})
     context.bot.copy_message.assert_awaited_once_with(
         chat_id=600,
         from_chat_id=PROMPT_CHAT_ID,

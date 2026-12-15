@@ -1,9 +1,11 @@
 import asyncio
+import gc
+import weakref
 import pytest
 from types import SimpleNamespace
 
 from sentinel.chain import SharedChainConnection
-from sentinel.config import ExplorerLinks, clear_config, get_config, set_config
+from sentinel.config import ExplorerLinks, clear_config, set_config
 from sentinel.notifications import (
     BroadcastDelivery,
     NotificationPlan,
@@ -253,7 +255,7 @@ class _FakeParametersRegistry:
 
 
 class _FakeCuratedAdapter:
-    def __init__(self, *, contracts=None, notifiable_events: set[str] | None = None):
+    def __init__(self, *, contracts=None):
         self.chain = _DummyConnectProvider()
         self.addresses = SimpleNamespace(
             module="0x0000000000000000000000000000000000000001",
@@ -266,17 +268,6 @@ class _FakeCuratedAdapter:
             parameters_registry=object(),
             meta_registry=_FakeMetaRegistry(),
         )
-        self._notifiable_events = notifiable_events or set()
-        self.remembered_labels: list[tuple[int, str | None]] = []
-
-    def catalog_events(self):
-        return self._notifiable_events
-
-    def notifiable_events(self):
-        return self._notifiable_events
-
-    def remember_node_operator_label(self, operator_id: int, name: str | None) -> None:
-        self.remembered_labels.append((operator_id, name))
 
 
 def _set_event_config():
@@ -340,7 +331,6 @@ async def test_general_delayed_penalty_cancelled_reports_event_amount(module_nam
             parameters_registry=object(),
             meta_registry=_FakeMetaRegistry(),
         ),
-        notifiable_events={event.event},
     )
     event_messages_class = (
         CommunityEventMessages if module_name == "community" else CuratedEventMessages
@@ -512,7 +502,6 @@ async def test_fee_splits_set_reads_previous_fee_splits_at_previous_block():
             parameters_registry=object(),
             meta_registry=_FakeMetaRegistry(),
         ),
-        notifiable_events={"FeeSplitsSet"},
     )
     event_messages = CommunityEventMessages(adapter, distribution_log_fetcher=_FakeFetcher({}))
     event = Event(
@@ -735,63 +724,66 @@ async def test_key_removal_charge_is_multiplied_by_removed_keys_count():
 
 
 @pytest.mark.asyncio
-async def test_fetch_distribution_log_success():
-    from sentinel.modules.community.events import CommunityEventMessages
-
-    event_messages = CommunityEventMessages.__new__(CommunityEventMessages)
+async def test_distribution_log_cache_keeps_three_cids_per_instance():
     fetcher = _FakeFetcher(result={"operators": {"123": {}}})
-    event_messages._distribution_log_fetcher = fetcher
+    messages = _distribution_event_messages("community", fetcher)
+    other = _distribution_event_messages("community", fetcher)
+    for cid in ("one", "two", "three"):
+        assert await messages._fetch_distribution_log(cid) == fetcher.result
+    await other._fetch_distribution_log("one")
+    await messages._fetch_distribution_log("one")
+    await messages._fetch_distribution_log("four")
+    await messages._fetch_distribution_log("two")
 
-    data = await event_messages._fetch_distribution_log("QmCID")
-
-    assert data == {"operators": {"123": {}}}
-    assert fetcher.calls == ["QmCID"]
-
-
-@pytest.mark.asyncio
-async def test_fetch_distribution_log_caches():
-    from sentinel.modules.community.events import CommunityEventMessages
-
-    event_messages = CommunityEventMessages.__new__(CommunityEventMessages)
-    fetcher = _FakeFetcher(result={"operators": {}})
-    event_messages._distribution_log_fetcher = fetcher
-
-    await event_messages._fetch_distribution_log("QmCID")
-    await event_messages._fetch_distribution_log("QmCID")
-
-    assert fetcher.calls == ["QmCID"]
+    assert fetcher.calls == ["one", "two", "three", "one", "four", "two"]
 
 
 @pytest.mark.asyncio
-async def test_fetch_distribution_log_handles_error():
-    from sentinel.modules.community.events import CommunityEventMessages
-
-    event_messages = CommunityEventMessages.__new__(CommunityEventMessages)
-    event_messages._distribution_log_fetcher = _FakeFetcher(exc=RuntimeError("boom"))
-
-    with pytest.raises(RuntimeError):
-        await event_messages._fetch_distribution_log("QmCID")
+@pytest.mark.parametrize("error", [RuntimeError("boom"), asyncio.TimeoutError("timeout")])
+async def test_distribution_log_cache_retries_after_failure(error):
+    fetcher = _FakeFetcher(result={}, exc=error)
+    messages = _distribution_event_messages("community", fetcher)
+    with pytest.raises(type(error)):
+        await messages._fetch_distribution_log("QmCID")
+    fetcher.exc = None
+    assert await messages._fetch_distribution_log("QmCID") == {}
+    assert fetcher.calls == ["QmCID", "QmCID"]
 
 
 @pytest.mark.asyncio
 async def test_fetch_distribution_log_requires_cid():
-    from sentinel.modules.community.events import CommunityEventMessages
-
-    event_messages = CommunityEventMessages.__new__(CommunityEventMessages)
-
-    with pytest.raises(ValueError):
-        await event_messages._fetch_distribution_log(None)
+    fetcher = _FakeFetcher()
+    messages = _distribution_event_messages("community", fetcher)
+    with pytest.raises(ValueError, match="log_cid must be provided"):
+        await messages._fetch_distribution_log(None)
+    assert fetcher.calls == []
 
 
 @pytest.mark.asyncio
-async def test_fetch_distribution_log_handles_timeout():
-    from sentinel.modules.community.events import CommunityEventMessages
+async def test_warm_caches_release_replaced_event_messages():
+    from sentinel.modules.curated.events import CuratedEventMessages
 
-    event_messages = CommunityEventMessages.__new__(CommunityEventMessages)
-    event_messages._distribution_log_fetcher = _FakeFetcher(exc=asyncio.TimeoutError("timeout"))
+    _set_event_config()
+    adapter = _FakeCuratedAdapter()
+    fetcher = _FakeFetcher(result={})
+    messages = CuratedEventMessages(adapter, distribution_log_fetcher=fetcher)
+    await messages._fetch_distribution_log("QmCID")
+    await messages._fetch_node_operator_metadata(42, 123)
 
-    with pytest.raises(asyncio.TimeoutError):
-        await event_messages._fetch_distribution_log("QmCID")
+    previous = weakref.ref(messages)
+    messages = CuratedEventMessages(adapter, distribution_log_fetcher=fetcher)
+    gc.collect()
+    assert previous() is None
+
+    await messages._fetch_distribution_log("QmCID")
+    await messages._fetch_node_operator_metadata(42, 123)
+    await messages._fetch_node_operator_metadata(42, 124)
+    assert fetcher.calls == ["QmCID", "QmCID"]
+    assert [call.calls for call in adapter.contracts.meta_registry.metadata_calls] == [
+        [{"block_identifier": 123}],
+        [{"block_identifier": 123}],
+        [{"block_identifier": 124}],
+    ]
 
 
 @pytest.mark.asyncio
@@ -800,15 +792,6 @@ async def test_distribution_log_updated_produces_strike_notifications():
     from sentinel.notifications import NotificationPlan
     from sentinel.models import Event
     from sentinel.modules.community import texts
-
-    set_config(
-        SimpleNamespace(
-            explorers=ExplorerLinks("https://etherscan.io", "https://beaconcha.in"),
-            module_ui_url="https://csm.lido.fi",
-        )
-    )
-    event_messages = CommunityEventMessages.__new__(CommunityEventMessages)
-    event_messages.cfg = get_config()
 
     payload = [
         {
@@ -824,13 +807,8 @@ async def test_distribution_log_updated_produces_strike_notifications():
         }
     ]
 
-    fetch_calls: list[str | None] = []
-
-    async def fake_fetch(log_cid):
-        fetch_calls.append(log_cid)
-        return payload
-
-    event_messages._distribution_log_fetcher = fake_fetch
+    fetcher = _FakeFetcher(result=payload)
+    event_messages = _distribution_event_messages("community", fetcher)
 
     event = Event(
         event="DistributionLogUpdated",
@@ -861,7 +839,7 @@ async def test_distribution_log_updated_produces_strike_notifications():
 
     assert delivery.render(frozenset({"777"})) == (fallback_message,)
     assert delivery.render(frozenset({"42", "777"})) == (operator_message,)
-    assert fetch_calls == ["cid123"]
+    assert fetcher.calls == ["cid123"]
 
 
 @pytest.mark.asyncio
@@ -871,15 +849,7 @@ async def test_distribution_log_updated_handles_empty_payload():
     from sentinel.models import Event
     from sentinel.modules.community import texts
 
-    set_config(
-        SimpleNamespace(
-            explorers=ExplorerLinks("https://etherscan.io", "https://beaconcha.in"),
-            module_ui_url="https://csm.lido.fi",
-        )
-    )
-    event_messages = CommunityEventMessages.__new__(CommunityEventMessages)
-    event_messages.cfg = get_config()
-    event_messages._distribution_log_fetcher = _FakeFetcher(result={})
+    event_messages = _distribution_event_messages("community", _FakeFetcher(result={}))
 
     event = Event(
         event="DistributionLogUpdated",
@@ -906,6 +876,7 @@ def _distribution_event_messages(module_name: str, fetcher: "_FakeFetcher"):
     from sentinel.modules.community.events import CommunityEventMessages
     from sentinel.modules.curated.events import CuratedEventMessages
 
+    _set_event_config()
     adapter = _FakeCuratedAdapter(
         contracts=SimpleNamespace(
             module=_FakeCuratedModule(
@@ -915,7 +886,6 @@ def _distribution_event_messages(module_name: str, fetcher: "_FakeFetcher"):
             parameters_registry=object(),
             meta_registry=_FakeMetaRegistry(metadata_names={42: "Operator Forty Two"}),
         ),
-        notifiable_events={"DistributionLogUpdated"},
     )
     event_messages_class = (
         CommunityEventMessages if module_name == "community" else CuratedEventMessages
@@ -942,7 +912,6 @@ def _distribution_log_event():
 async def test_distribution_log_updated_skips_zero_distributed_rewards_without_strikes(
     module_name,
 ):
-    _set_event_config()
     fetcher = _FakeFetcher(result={"operators": {"42": {"validators": {"1": {"strikes": 0}}}}})
     event_messages = _distribution_event_messages(module_name, fetcher)
 
@@ -957,7 +926,6 @@ async def test_distribution_log_updated_skips_zero_distributed_rewards_without_s
 @pytest.mark.asyncio
 @pytest.mark.parametrize("module_name", ["community", "curated"])
 async def test_distribution_log_updated_sends_strikes_for_zero_distributed_rewards(module_name):
-    _set_event_config()
     payload = {
         "operators": {
             "42": {"validators": {"124": {"strikes": 2}}},
@@ -996,7 +964,6 @@ async def test_distribution_log_updated_falls_back_on_malformed_log(
     payload,
     distributed,
 ):
-    _set_event_config()
     event_messages = _distribution_event_messages(module_name, _FakeFetcher(result=payload))
     event = _distribution_log_event()
 
@@ -1031,7 +998,6 @@ async def test_curated_distribution_log_updated_enriches_strike_operator_name():
             parameters_registry=object(),
             meta_registry=meta_registry,
         ),
-        notifiable_events={"DistributionLogUpdated"},
     )
     payload = {
         "operators": {
@@ -1071,23 +1037,18 @@ async def test_curated_distribution_log_updated_enriches_strike_operator_name():
 
 
 @pytest.mark.asyncio
-async def test_get_notification_plan_skips_disallowed_event():
+@pytest.mark.parametrize(
+    "event_name", ["Unknown", "NodeOperatorAdded", "KeyAllocatedBalanceChanged"]
+)
+async def test_get_notification_plan_skips_disallowed_event(event_name):
     from sentinel.modules.community.events import CommunityEventMessages
     from sentinel.models import Event
 
-    class DummyAdapter:
-        def catalog_events(self):
-            return set()
-
-        def notifiable_events(self):
-            return set()
-
     event_messages = CommunityEventMessages.__new__(CommunityEventMessages)
-    event_messages.module_adapter = DummyAdapter()
 
     event = Event(
-        event="DepositedSigningKeysCountChanged",
-        args={"nodeOperatorId": 321, "depositedKeysCount": 1},
+        event=event_name,
+        args={},
         block=1,
         tx=HexBytes("0xdeadbeef"),
         address="0x0000000000000000000000000000000000000000",
@@ -1106,19 +1067,11 @@ async def test_get_notification_plan_sets_node_operator_target():
     from sentinel.notifications import NotificationPlan
     from sentinel.models import Event
 
-    class DummyAdapter:
-        def catalog_events(self):
-            return {"DepositedSigningKeysCountChanged"}
-
-        def notifiable_events(self):
-            return {"DepositedSigningKeysCountChanged"}
-
     event_messages = CommunityEventMessages.__new__(CommunityEventMessages)
     event_messages.chain = _DummyConnectProvider()
     event_messages.cfg = SimpleNamespace(
         explorers=ExplorerLinks("https://etherscan.io", "https://beaconcha.in"),
     )
-    event_messages.module_adapter = DummyAdapter()
     event_messages.module = _FakeCuratedModule(
         0, {321: SimpleNamespace(totalAddedKeys=0, totalDepositedKeys=0)}
     )
@@ -1141,7 +1094,7 @@ async def test_get_notification_plan_sets_node_operator_target():
     assert "Deposit digest" in delivery.render(frozenset({"321"}))[0]
 
 
-def test_curated_event_messages_reconfigure_extends_base_bindings():
+def test_curated_event_messages_extends_base_bindings():
     from sentinel.modules.curated.events import CuratedEventMessages
 
     _set_event_config()
@@ -1157,9 +1110,6 @@ def test_curated_event_messages_reconfigure_extends_base_bindings():
 
     assert event_messages.module_adapter is adapter
     assert event_messages.chain is adapter.chain
-    assert event_messages.module_address == adapter.addresses.module
-    assert event_messages.accounting_address == adapter.addresses.accounting
-    assert event_messages.parameters_registry_address == adapter.addresses.parameters_registry
     assert event_messages.module is contracts.module
     assert event_messages.accounting is contracts.accounting
     assert event_messages.parametersRegistry is contracts.parameters_registry
@@ -1181,7 +1131,6 @@ async def test_curated_get_notification_plan_uses_inherited_base_handler():
             parameters_registry=object(),
             meta_registry=_FakeMetaRegistry(metadata_names={42: "Galaxy - PTO"}),
         ),
-        notifiable_events={"DepositedSigningKeysCountChanged"},
     )
     event_messages = CuratedEventMessages(adapter, distribution_log_fetcher=_FakeFetcher(result={}))
     event = Event(
@@ -1211,35 +1160,6 @@ async def test_curated_get_notification_plan_uses_inherited_base_handler():
 
 
 @pytest.mark.asyncio
-async def test_curated_resumed_builds_temporary_release_broadcast():
-    from sentinel.models import Event
-    from sentinel.modules.curated.events import CuratedEventMessages
-    from sentinel.notifications import NotificationPlan
-
-    _set_event_config()
-    adapter = _FakeCuratedAdapter(notifiable_events={"Resumed"})
-    event_messages = CuratedEventMessages(adapter, distribution_log_fetcher=_FakeFetcher(result={}))
-    event = Event(
-        event="Resumed",
-        args={},
-        block=123,
-        tx=HexBytes("0xdeadbeef"),
-        address=adapter.addresses.module,
-        log_index=0,
-        transaction_index=0,
-    )
-
-    plan = await event_messages.get_notification_plan(_notification(event))
-
-    assert isinstance(plan, NotificationPlan)
-    assert _broadcast_operator_ids(plan) is None
-    message = _broadcast(plan)
-    assert message is not None
-    assert "Curated Module is live" in message
-    assert "Transaction" in message
-
-
-@pytest.mark.asyncio
 async def test_curated_footer_enriches_node_operator_name_and_caches_metadata():
     from sentinel.models import Event
     from sentinel.modules.curated.events import CuratedEventMessages
@@ -1255,7 +1175,6 @@ async def test_curated_footer_enriches_node_operator_name_and_caches_metadata():
             parameters_registry=object(),
             meta_registry=meta_registry,
         ),
-        notifiable_events={"TotalSigningKeysCountChanged"},
     )
     event_messages = CuratedEventMessages(adapter, distribution_log_fetcher=_FakeFetcher(result={}))
     event = Event(
@@ -1295,7 +1214,6 @@ async def test_curated_footer_falls_back_when_metadata_fetch_fails():
             parameters_registry=object(),
             meta_registry=_FakeMetaRegistry(metadata_exc=TimeoutError("metadata unavailable")),
         ),
-        notifiable_events={"TotalSigningKeysCountChanged"},
     )
     event_messages = CuratedEventMessages(adapter, distribution_log_fetcher=_FakeFetcher(result={}))
     event = Event(
@@ -1323,7 +1241,7 @@ async def test_curated_bond_deposited_eth_formats_tx_only_message():
     from sentinel.notifications import NotificationPlan
 
     _set_event_config()
-    adapter = _FakeCuratedAdapter(notifiable_events={"BondDepositedETH"})
+    adapter = _FakeCuratedAdapter()
     event_messages = CuratedEventMessages(adapter, distribution_log_fetcher=_FakeFetcher(result={}))
     event = Event(
         event="BondDepositedETH",
@@ -1366,7 +1284,6 @@ async def test_curated_operator_group_created_targets_all_added_sub_node_operato
             parameters_registry=object(),
             meta_registry=meta_registry,
         ),
-        notifiable_events={"OperatorGroupCreated"},
     )
     event_messages = CuratedEventMessages(adapter, distribution_log_fetcher=_FakeFetcher(result={}))
     event = Event(
@@ -1441,7 +1358,6 @@ async def test_curated_operator_group_updated_targets_only_changed_sub_node_oper
             parameters_registry=object(),
             meta_registry=meta_registry,
         ),
-        notifiable_events={"OperatorGroupUpdated"},
     )
     event_messages = CuratedEventMessages(adapter, distribution_log_fetcher=_FakeFetcher(result={}))
     event = Event(
@@ -1524,7 +1440,6 @@ async def test_curated_operator_group_batch_renders_net_diff_for_clear_and_creat
             parameters_registry=object(),
             meta_registry=meta_registry,
         ),
-        notifiable_events={"OperatorGroupUpdated"},
     )
     event_messages = CuratedEventMessages(adapter, distribution_log_fetcher=_FakeFetcher(result={}))
     block_events = [
@@ -1612,7 +1527,6 @@ async def test_curated_operator_group_updated_notifies_group_name_change():
             parameters_registry=object(),
             meta_registry=meta_registry,
         ),
-        notifiable_events={"OperatorGroupUpdated"},
     )
     event_messages = CuratedEventMessages(adapter, distribution_log_fetcher=_FakeFetcher(result={}))
     event = Event(
@@ -1665,7 +1579,6 @@ async def test_curated_effective_weight_changes_render_one_summary_per_chat():
             parameters_registry=object(),
             meta_registry=meta_registry,
         ),
-        notifiable_events={"NodeOperatorEffectiveWeightChanged"},
     )
     event_messages = CuratedEventMessages(adapter, distribution_log_fetcher=_FakeFetcher(result={}))
     events = (
@@ -1740,7 +1653,6 @@ async def test_curated_top_up_allocation_enabled_in_upgrade_tx_renders_one_summa
             parameters_registry=object(),
             meta_registry=meta_registry,
         ),
-        notifiable_events={"TopUpAllocationEnabled"},
     )
     event_messages = CuratedEventMessages(adapter, distribution_log_fetcher=_FakeFetcher(result={}))
     # finalizeUpgradeV2 emits one event per operator in a single transaction.
@@ -1788,7 +1700,6 @@ async def test_curated_top_up_allocation_disabled_across_transactions_uses_block
             parameters_registry=object(),
             meta_registry=meta_registry,
         ),
-        notifiable_events={"TopUpAllocationDisabled"},
     )
     event_messages = CuratedEventMessages(adapter, distribution_log_fetcher=_FakeFetcher(result={}))
     events = (
@@ -1843,10 +1754,6 @@ async def test_curated_group_rename_and_weight_change_notify_independently():
             parameters_registry=object(),
             meta_registry=meta_registry,
         ),
-        notifiable_events={
-            "NodeOperatorEffectiveWeightChanged",
-            "OperatorGroupUpdated",
-        },
     )
     event_messages = CuratedEventMessages(adapter, distribution_log_fetcher=_FakeFetcher(result={}))
     weight_event = Event(
@@ -1905,7 +1812,6 @@ async def test_curated_empty_operator_group_rename_has_no_delivery_plan():
             parameters_registry=object(),
             meta_registry=meta_registry,
         ),
-        notifiable_events={"OperatorGroupUpdated"},
     )
     event_messages = CuratedEventMessages(adapter, distribution_log_fetcher=_FakeFetcher(result={}))
     event = Event(
@@ -1956,7 +1862,6 @@ async def test_curated_operator_group_updated_notifies_unchanged_operators_on_gr
             parameters_registry=object(),
             meta_registry=meta_registry,
         ),
-        notifiable_events={"OperatorGroupUpdated"},
     )
     event_messages = CuratedEventMessages(adapter, distribution_log_fetcher=_FakeFetcher(result={}))
     event = Event(
@@ -2021,7 +1926,6 @@ async def test_curated_operator_group_cleared_lists_all_affected_node_operators(
             parameters_registry=object(),
             meta_registry=meta_registry,
         ),
-        notifiable_events={"OperatorGroupCleared"},
     )
     event_messages = CuratedEventMessages(adapter, distribution_log_fetcher=_FakeFetcher(result={}))
     event = Event(
@@ -2075,7 +1979,6 @@ async def test_curated_bond_curve_weight_set_targets_mapped_node_operators():
             parameters_registry=object(),
             meta_registry=_FakeMetaRegistry(metadata_names={0: "Operator Zero", 2: "Operator Two"}),
         ),
-        notifiable_events={"BondCurveWeightSet"},
     )
     event_messages = CuratedEventMessages(adapter, distribution_log_fetcher=_FakeFetcher(result={}))
     event = Event(
@@ -2122,7 +2025,6 @@ async def test_curated_bond_curve_weight_set_skips_unassigned_curve():
             parameters_registry=object(),
             meta_registry=_FakeMetaRegistry(),
         ),
-        notifiable_events={"BondCurveWeightSet"},
     )
     event_messages = CuratedEventMessages(adapter, distribution_log_fetcher=_FakeFetcher(result={}))
     event = Event(
@@ -2601,7 +2503,6 @@ async def test_total_signing_keys_count_changed_skips_net_zero_within_a_block():
     module = _FakeCuratedModule(0, {42: SimpleNamespace(totalAddedKeys=2)})
     adapter = _FakeCuratedAdapter(
         contracts=SimpleNamespace(module=module, accounting=object(), parameters_registry=object()),
-        notifiable_events={added.event},
     )
     event_messages = CommunityEventMessages(adapter)
     [aggregator] = node_operator_aggregators_from_event_handlers(

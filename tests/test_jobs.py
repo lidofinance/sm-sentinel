@@ -1,17 +1,18 @@
-from pathlib import Path
 from datetime import UTC, datetime, time
+from pathlib import Path
 from types import SimpleNamespace
 from typing import cast
 from unittest.mock import AsyncMock, Mock
 
 import pytest
 from hexbytes import HexBytes
-
-from sentinel.app.storage import BotStorage
+from sentinel.app.chain_state import BufferedEvent
+from sentinel.app.database_models import ChainStateRow
 from sentinel.app.secrets import SecretBundle
 from sentinel.config import Config
 from sentinel.jobs import JobContext, latest_scheduled_for
-from sentinel.models import Event
+from sentinel.models import Event, EventHandler
+from sentinel.services.aggregation import EventProcessor
 from sentinel.services.digest import DigestGroups
 
 DIGEST_TIME = time(9, 0, tzinfo=UTC)
@@ -29,9 +30,9 @@ def test_job_context_rejects_registered_digest_without_job():
 
 
 @pytest.mark.asyncio
-async def test_scheduled_jobs_have_distinct_names(tmp_path: Path):
+async def test_scheduled_jobs_have_distinct_names(tmp_path: Path, chain_state):
     app = SimpleNamespace(
-        bot_data={},
+        runtime=SimpleNamespace(chain_state=chain_state),
         job_queue=SimpleNamespace(
             run_repeating=Mock(),
             run_daily=Mock(),
@@ -56,20 +57,20 @@ async def test_scheduled_jobs_have_distinct_names(tmp_path: Path):
         "time": DIGEST_TIME,
     }
     app.job_queue.run_once.assert_not_called()
-    assert BotStorage(app.bot_data).scheduled_jobs.completed_for("deposit_digest") == datetime(
-        2026, 8, 8, 9, 0, tzinfo=UTC
-    )
+    async with chain_state.database.session() as session:
+        assert (await session.get_one(ChainStateRow, 1)).digest_completed_at == datetime(
+            2026, 8, 8, 9, tzinfo=UTC
+        ).timestamp()
 
 
 @pytest.mark.asyncio
-async def test_scheduled_jobs_skip_recovery_for_completed_boundary():
-    bot_data: dict = {}
-    BotStorage(bot_data).scheduled_jobs.mark_completed(
-        "deposit_digest",
+async def test_scheduled_jobs_skip_recovery_for_completed_boundary(chain_state):
+    await chain_state.complete_digest(
+        [],
         datetime(2026, 8, 8, 9, 0, tzinfo=UTC),
     )
     app = SimpleNamespace(
-        bot_data=bot_data,
+        runtime=SimpleNamespace(chain_state=chain_state),
         job_queue=SimpleNamespace(
             run_repeating=Mock(),
             run_daily=Mock(),
@@ -88,22 +89,25 @@ async def test_scheduled_jobs_skip_recovery_for_completed_boundary():
 
 
 @pytest.mark.asyncio
-async def test_scheduled_jobs_recover_pending_digest_without_completion_marker():
-    bot_data: dict = {}
-    BotStorage(bot_data).digests.append(
-        DigestGroups.DEPOSITED_SIGNING_KEYS,
-        Event(
-            event="DepositedSigningKeysCountChanged",
-            args={"nodeOperatorId": 42, "depositedKeysCount": 37},
-            block=123,
-            tx=HexBytes("0xdeadbeef"),
-            address="0x0000000000000000000000000000000000000000",
-            log_index=0,
-            transaction_index=0,
-        ),
+async def test_scheduled_jobs_recover_pending_digest_without_completion_marker(chain_state):
+    await chain_state.append(
+        [
+            BufferedEvent(
+                Event(
+                    event="DepositedSigningKeysCountChanged",
+                    args={"nodeOperatorId": 42, "depositedKeysCount": 37},
+                    block=123,
+                    tx=HexBytes("0xdeadbeef"),
+                    address="0x0000000000000000000000000000000000000000",
+                    log_index=0,
+                    transaction_index=0,
+                ),
+                DigestGroups.DEPOSITED_SIGNING_KEYS,
+            )
+        ]
     )
     app = SimpleNamespace(
-        bot_data=bot_data,
+        runtime=SimpleNamespace(chain_state=chain_state),
         job_queue=SimpleNamespace(
             run_repeating=Mock(),
             run_daily=Mock(),
@@ -122,18 +126,18 @@ async def test_scheduled_jobs_recover_pending_digest_without_completion_marker()
         "name": "deposit_digest_recovery",
         "when": 0,
     }
-    assert BotStorage(bot_data).scheduled_jobs.completed_for("deposit_digest") is None
+    async with chain_state.database.session() as session:
+        assert (await session.get_one(ChainStateRow, 1)).digest_completed_at is None
 
 
 @pytest.mark.asyncio
-async def test_scheduled_jobs_recover_missed_boundary():
-    bot_data: dict = {}
-    BotStorage(bot_data).scheduled_jobs.mark_completed(
-        "deposit_digest",
+async def test_scheduled_jobs_recover_missed_boundary(chain_state):
+    await chain_state.complete_digest(
+        [],
         datetime(2026, 8, 7, 9, 0, tzinfo=UTC),
     )
     app = SimpleNamespace(
-        bot_data=bot_data,
+        runtime=SimpleNamespace(chain_state=chain_state),
         job_queue=SimpleNamespace(
             run_repeating=Mock(),
             run_daily=Mock(),
@@ -155,25 +159,33 @@ async def test_scheduled_jobs_recover_missed_boundary():
 
 
 @pytest.mark.asyncio
-async def test_deposit_digest_job_flushes_through_processed_block():
-    supervisor = SimpleNamespace(flush_digest=AsyncMock(return_value=1))
+async def test_deposit_digest_job_flushes_through_processed_block(chain_state):
+    await chain_state.checkpoint(123)
+    await chain_state.complete_digest([], datetime(2026, 8, 7, 9, tzinfo=UTC))
+    name = DigestGroups.DEPOSITED_SIGNING_KEYS
+    processor = EventProcessor(
+        state=chain_state,
+        emit_notification=AsyncMock(),
+        module_adapter=SimpleNamespace(
+            event_handlers={
+                "Deposit": EventHandler("Deposit", notification=AsyncMock(), digest_name=name)
+            },
+            event_aggregators=tuple,
+        ),
+    )
+    supervisor = SimpleNamespace(
+        wait_until_subscribed=AsyncMock(),
+        flush_digest=AsyncMock(side_effect=processor.flush_digest),
+    )
     context = SimpleNamespace(
-        bot_storage=BotStorage({"block": 123}),
-        runtime=SimpleNamespace(module_supervisor=supervisor),
+        runtime=SimpleNamespace(module_supervisor=supervisor, chain_state=chain_state)
     )
-    job_context = JobContext(
-        config=TEST_CONFIG,
-        digest_names=DIGEST_NAMES,
-        now=lambda: NOW,
-    )
-
-    assert await job_context._flush_deposit_digest(context) is True
-    supervisor.flush_digest.assert_awaited_once_with(DigestGroups.DEPOSITED_SIGNING_KEYS, 123)
-    assert context.bot_storage.scheduled_jobs.completed_for("deposit_digest") == datetime(
-        2026, 8, 8, 9, 0, tzinfo=UTC
-    )
-
-    assert await job_context._flush_deposit_digest(context) is True
+    job_context = JobContext(config=TEST_CONFIG, digest_names=DIGEST_NAMES, now=lambda: NOW)
+    assert await job_context._flush_deposit_digest(context)
+    supervisor.flush_digest.assert_awaited_once_with(name, 123, datetime(2026, 8, 8, 9, tzinfo=UTC))
+    await chain_state.database.close()
+    await chain_state.database.open(123)
+    assert await job_context._flush_deposit_digest(context)
     supervisor.flush_digest.assert_awaited_once()
 
 

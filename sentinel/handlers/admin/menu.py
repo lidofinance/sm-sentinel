@@ -4,7 +4,6 @@ from telegram import InlineKeyboardButton, InlineKeyboardMarkup, Update
 
 from sentinel.handlers.admin.common import admin_only
 from sentinel.handlers.state import Callback, States
-from sentinel.handlers.utils import get_active_subscription_counts, get_subscription_totals
 
 if TYPE_CHECKING:
     from sentinel.app.context import BotContext
@@ -30,9 +29,24 @@ async def admin_menu(update: Update, context: "BotContext") -> States:
         ],
         [InlineKeyboardButton(texts.BUTTON_BACK, callback_data=Callback.BACK.value)],
     ]
-    await query.edit_message_text(
-        text=texts.ADMIN_MENU_TEXT, reply_markup=InlineKeyboardMarkup(keyboard)
-    )
+    title = texts.ADMIN_MENU_TEXT
+    if context.runtime.config.dry_run:
+        chat_id = query.from_user.id
+        choice = {f"{Callback.ADMIN_DRY_RUN}:1": True, f"{Callback.ADMIN_DRY_RUN}:0": False}
+        enabled = await context.runtime.subscriptions.preview_setting(
+            chat_id, choice.get(query.data)
+        )
+        title += "\n🧪 Dry run previews • Subscribers and broadcasts stay active."
+        keyboard.insert(
+            -1,
+            [
+                InlineKeyboardButton(
+                    "Stop receiving all alerts" if enabled else "Receive all alerts",
+                    callback_data=f"{Callback.ADMIN_DRY_RUN}:{int(not enabled)}",
+                )
+            ],
+        )
+    await query.edit_message_text(text=title, reply_markup=InlineKeyboardMarkup(keyboard))
     return States.ADMIN
 
 
@@ -47,12 +61,12 @@ async def subscriptions(update: Update, context: "BotContext"):
         return States.ADMIN if query is not None else States.WELCOME
     chat_id = chat.id
 
-    counts = get_active_subscription_counts(context.bot_storage)
+    total_subscribers, counts = await context.runtime.subscriptions.counts()
 
     if not counts:
         full_text = "No active subscriptions."
     else:
-        total_subscribers, active_node_operators = get_subscription_totals(context.bot_storage)
+        active_node_operators = len(counts)
 
         def sort_key(k: str):
             return (0, int(k)) if k.isdigit() else (1, k)
@@ -68,7 +82,7 @@ async def subscriptions(update: Update, context: "BotContext"):
             c = counts[no_id]
             sub_word = "subscriber" if c["total"] == 1 else "subscribers"
             lines.append(
-                f"#{no_id}: {c['total']} {sub_word} (users:{c['users']}, groups:{c['groups']}, channels:{c['channels']})"
+                f"#{no_id}: {c['total']} {sub_word} (users:{c['private']}, groups:{c['group']}, channels:{c['channel']})"
             )
         full_text = "\n".join(lines)
 

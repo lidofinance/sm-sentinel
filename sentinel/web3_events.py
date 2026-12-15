@@ -22,14 +22,21 @@ def build_event_bindings(module_adapter: BaseModuleAdapter) -> EventBindingSet:
     explicitly_sourced_events = {
         event_name for source in event_sources for event_name in (source.event_names or ())
     }
-    event_names = (
-        module_adapter.notifiable_events()
-        | module_adapter.side_effect_events()
-        | explicitly_sourced_events
-    )
+    handlers = module_adapter.event_handlers
+    requested = set(handlers) | explicitly_sourced_events
+    topics = topics_to_follow(requested, *module_adapter.topic_abis())
+    missing = requested - {abi["name"] for abi in topics.values()}
+    if missing:
+        raise RuntimeError(f"Missing event ABI: {sorted(missing)}")
+    # Explicit sources also supply auxiliary logs such as ModuleFeeDistributed.
+    active = explicitly_sourced_events | {
+        name
+        for name, handler in handlers.items()
+        if handler.enabled_notification is not None or handler.update_state is not None
+    }
     return EventBindingSet(
         event_sources=event_sources,
-        abi_by_topics=topics_to_follow(event_names, *module_adapter.topic_abis()),
+        abi_by_topics={topic: abi for topic, abi in topics.items() if abi["name"] in active},
     )
 
 

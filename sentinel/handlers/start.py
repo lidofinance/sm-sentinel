@@ -6,10 +6,8 @@ from telegram import CallbackQuery, Chat, InlineKeyboardButton, InlineKeyboardMa
 from telegram.constants import ParseMode
 from telegram.error import BadRequest, TelegramError
 
-from sentinel.app.alertmanager_storage import AlertmanagerPreferences
-from sentinel.app.storage import normalise_node_operator_id
+from sentinel.app.chats import normalise_node_operator_id
 from sentinel.handlers.state import Callback, States
-from sentinel.handlers.tracking import add_user_if_required
 from sentinel.handlers.utils import is_admin, reply_with_markup
 from sentinel.modules.base import NodeOperatorOption
 from sentinel.modules.formatting import Code, markdown
@@ -140,13 +138,11 @@ def _build_operator_keyboard(
     )
 
 
-async def _format_following(context: "BotContext", node_operator_ids: set[str]) -> str:
+def _format_following(context: "BotContext", node_operator_ids: set[str]) -> str:
     labels = []
     for node_operator_id in _sort_node_operator_ids(node_operator_ids):
         if node_operator_id.isdecimal():
-            labels.append(
-                await context.runtime.module_adapter.node_operator_label(int(node_operator_id))
-            )
+            labels.append(context.runtime.module_adapter.node_operator_label(int(node_operator_id)))
         else:
             labels.append(f"#{node_operator_id}")
     if all(label.startswith("#") and label[1:].isdigit() for label in labels):
@@ -154,7 +150,7 @@ async def _format_following(context: "BotContext", node_operator_ids: set[str]) 
     return "\n".join(f"- {label}" for label in labels)
 
 
-async def _followed_operator_options(
+def _followed_operator_options(
     context: "BotContext", node_operator_ids: set[str]
 ) -> tuple[NodeOperatorOption, ...]:
     options = []
@@ -165,28 +161,27 @@ async def _followed_operator_options(
         options.append(
             NodeOperatorOption(
                 id=numeric_id,
-                label=await context.runtime.module_adapter.node_operator_label(numeric_id),
+                label=context.runtime.module_adapter.node_operator_label(numeric_id),
             )
         )
     return tuple(options)
 
 
 async def _build_follow_prompt(
-    context: "BotContext", page: int = 0
+    context: "BotContext", chat_id: int, page: int = 0
 ) -> tuple[str, InlineKeyboardMarkup]:
     texts = context.runtime.module_adapter.texts
-    chat_storage = context.chat_storage()
-    node_operator_ids = chat_storage.node_operators.ids()
+    node_operator_ids = await context.runtime.subscriptions.following(chat_id)
     text = texts.FOLLOW_NODE_OPERATOR_TEXT
     if node_operator_ids:
         text = (
             texts.FOLLOW_NODE_OPERATOR_FOLLOWING.format(
-                await _format_following(context, node_operator_ids)
+                _format_following(context, node_operator_ids)
             )
             + text
         )
 
-    options = await context.runtime.module_adapter.node_operator_options()
+    options = context.runtime.module_adapter.node_operator_options()
     options = tuple(option for option in options if str(option.id) not in node_operator_ids)
     return text, _build_operator_keyboard(
         texts=texts,
@@ -198,20 +193,19 @@ async def _build_follow_prompt(
 
 
 async def _build_unfollow_prompt(
-    context: "BotContext", page: int = 0
+    context: "BotContext", chat_id: int, page: int = 0
 ) -> tuple[str, InlineKeyboardMarkup]:
     texts = context.runtime.module_adapter.texts
-    chat_storage = context.chat_storage()
-    node_operator_ids = chat_storage.node_operators.ids()
+    node_operator_ids = await context.runtime.subscriptions.following(chat_id)
     if node_operator_ids:
         text = texts.UNFOLLOW_NODE_OPERATOR_FOLLOWING.format(
-            await _format_following(context, node_operator_ids)
+            _format_following(context, node_operator_ids)
         )
         text += texts.UNFOLLOW_NODE_OPERATOR_TEXT
     else:
         text = texts.UNFOLLOW_NODE_OPERATOR_NOT_FOLLOWING
 
-    options = await _followed_operator_options(context, node_operator_ids)
+    options = _followed_operator_options(context, node_operator_ids)
     return text, _build_operator_keyboard(
         texts=texts,
         options=options,
@@ -221,15 +215,12 @@ async def _build_unfollow_prompt(
     )
 
 
-async def _valid_node_operator_ids(
-    context: "BotContext", ids: list[str]
-) -> tuple[list[str], list[str]]:
+def _valid_node_operator_ids(context: "BotContext", ids: list[str]) -> tuple[list[str], list[str]]:
     valid_ids: list[str] = []
     invalid_ids: list[str] = []
     for node_operator_id in ids:
-        if (
-            node_operator_id.isdecimal()
-            and await context.runtime.module_adapter.is_valid_operator_id(int(node_operator_id))
+        if node_operator_id.isdecimal() and context.runtime.module_adapter.is_valid_operator_id(
+            int(node_operator_id)
         ):
             valid_ids.append(str(int(node_operator_id)))
         else:
@@ -238,10 +229,9 @@ async def _valid_node_operator_ids(
 
 
 async def _build_welcome(
-    context: "BotContext", user_id: int, *, chat_type: str
+    context: "BotContext", user_id: int, *, chat_id: int, chat_type: str
 ) -> tuple[str, InlineKeyboardMarkup]:
     texts = context.runtime.module_adapter.texts
-    chat_storage = context.chat_storage()
     keyboard = [
         [
             InlineKeyboardButton(
@@ -270,22 +260,25 @@ async def _build_welcome(
         )
 
     text = texts.WELCOME_TEXT
-    node_operator_ids = chat_storage.node_operators.ids()
+    node_operator_ids = await context.runtime.subscriptions.following(chat_id)
     if node_operator_ids:
         text += texts.FOLLOW_NODE_OPERATOR_FOLLOWING.format(
-            await _format_following(context, node_operator_ids)
+            _format_following(context, node_operator_ids)
         )
     return text, InlineKeyboardMarkup(keyboard)
 
 
 async def start(update: Update, context: "BotContext") -> States:
-    await add_user_if_required(update, context)
     user = update.effective_user
     chat = update.effective_chat
     if user is None or chat is None:
         return States.WELCOME
 
-    text, reply_markup = await _build_welcome(context, user.id, chat_type=chat.type)
+    if chat.type in (Chat.PRIVATE, Chat.GROUP, Chat.SUPERGROUP):
+        await context.runtime.subscriptions.membership(chat.id, chat.type, True)
+    text, reply_markup = await _build_welcome(
+        context, user.id, chat_id=chat.id, chat_type=chat.type
+    )
     await context.bot.send_message(
         chat_id=chat.id,
         text=text,
@@ -302,7 +295,9 @@ async def start_over(update: Update, context: "BotContext") -> States:
     if query is None or user is None or chat is None:
         return States.WELCOME
 
-    text, reply_markup = await _build_welcome(context, user.id, chat_type=chat.type)
+    text, reply_markup = await _build_welcome(
+        context, user.id, chat_id=chat.id, chat_type=chat.type
+    )
     await _edit_message_text(
         query,
         text=text,
@@ -325,14 +320,9 @@ def _alertmanager_source_token(source_id: str) -> str:
 async def _render_alertmanager_settings(
     query: CallbackQuery, context: "BotContext", chat_id: int, source_ids: list[str], page: int
 ) -> None:
-    database = context.runtime.database
-    async with database.session() as session:
-        preferences = await AlertmanagerPreferences(session).for_chat(chat_id)
+    settings = await context.runtime.subscriptions.source_settings(chat_id, source_ids)
     buttons = []
-    for source_id in source_ids:
-        enabled = preferences.get(
-            source_id, database.identity.module_type.alertmanager_enabled_by_default
-        )
+    for source_id, enabled in settings.items():
         buttons.append(
             InlineKeyboardButton(
                 f"{'On' if enabled else 'Off'} · {source_id}",
@@ -397,20 +387,14 @@ async def set_alertmanager_alerts(update: Update, context: "BotContext") -> None
     for index, source_id in enumerate(source_ids):
         if _alertmanager_source_token(source_id) != token:
             continue
-        async with context.runtime.chat_migrations.state_lock:
-            database = context.runtime.database
-            async with database.transaction() as session:
-                changed = await AlertmanagerPreferences(session).set_enabled(
-                    chat.id,
-                    source_id,
-                    enabled=enabled,
-                    default_enabled=database.identity.module_type.alertmanager_enabled_by_default,
-                )
-        if changed and chat.type != Chat.PRIVATE:
+        changed_chat = await context.runtime.subscriptions.set_source_enabled(
+            chat.id, source_id, enabled=enabled
+        )
+        if changed_chat is not None and chat.type != Chat.PRIVATE:
             state = "on" if enabled else "off"
             try:
                 await context.bot.send_message(
-                    chat_id=chat.id,
+                    chat_id=changed_chat,
                     text=markdown(
                         "Alertmanager · ",
                         Code(source_id),
@@ -435,11 +419,12 @@ async def set_alertmanager_alerts(update: Update, context: "BotContext") -> None
 
 async def follow_node_operator(update: Update, context: "BotContext") -> States:
     query = update.callback_query
-    if query is None:
+    chat = update.effective_chat
+    if chat is None or query is None:
         return States.FOLLOW_NODE_OPERATOR
     await query.answer()
 
-    text, reply_markup = await _build_follow_prompt(context)
+    text, reply_markup = await _build_follow_prompt(context, chat.id)
     await _edit_message_text(query, text=text, reply_markup=reply_markup)
     return States.FOLLOW_NODE_OPERATOR
 
@@ -458,12 +443,9 @@ async def follow_node_operator_message(update: Update, context: "BotContext") ->
         return States.FOLLOW_NODE_OPERATOR
 
     node_operator_ids = _parse_node_operator_ids(message.text)
-    valid_ids, invalid_ids = await _valid_node_operator_ids(context, node_operator_ids)
+    valid_ids, invalid_ids = _valid_node_operator_ids(context, node_operator_ids)
     if valid_ids and not invalid_ids:
-        chat_storage = context.chat_storage()
-        for node_operator_id in valid_ids:
-            context.bot_storage.node_operator_chats.subscribe(node_operator_id, message.chat_id)
-            chat_storage.node_operators.follow(node_operator_id)
+        await context.runtime.subscriptions.follow(message.chat_id, message.chat.type, valid_ids)
         followed_text = (
             texts.NODE_OPERATOR_FOLLOWED.format(valid_ids[0])
             if len(valid_ids) == 1
@@ -489,12 +471,13 @@ async def follow_node_operator_message(update: Update, context: "BotContext") ->
 
 async def follow_node_operator_page(update: Update, context: "BotContext") -> States:
     query = update.callback_query
-    if query is None or query.data is None:
+    chat = update.effective_chat
+    if chat is None or query is None or query.data is None:
         return States.FOLLOW_NODE_OPERATOR
     await query.answer()
 
     page = int(query.data.removeprefix(FOLLOW_OPERATOR_PAGE_PREFIX))
-    text, reply_markup = await _build_follow_prompt(context, page)
+    text, reply_markup = await _build_follow_prompt(context, chat.id, page)
     await _edit_message_text(query, text=text, reply_markup=reply_markup)
     return States.FOLLOW_NODE_OPERATOR
 
@@ -508,12 +491,12 @@ async def follow_node_operator_button(update: Update, context: "BotContext") -> 
 
     texts = context.runtime.module_adapter.texts
     node_operator_id = query.data.removeprefix(FOLLOW_OPERATOR_PREFIX)
-    valid_ids, invalid_ids = await _valid_node_operator_ids(context, [node_operator_id])
+    valid_ids, invalid_ids = _valid_node_operator_ids(context, [node_operator_id])
     if valid_ids and not invalid_ids:
         node_operator_id = valid_ids[0]
-        chat_storage = context.chat_storage()
-        context.bot_storage.node_operator_chats.subscribe(node_operator_id, effective_chat.id)
-        chat_storage.node_operators.follow(node_operator_id)
+        await context.runtime.subscriptions.follow(
+            effective_chat.id, effective_chat.type, valid_ids
+        )
         await _edit_message_text(
             query,
             text=texts.NODE_OPERATOR_FOLLOWED.format(node_operator_id),
@@ -535,11 +518,12 @@ async def follow_node_operator_button(update: Update, context: "BotContext") -> 
 
 async def unfollow_node_operator(update: Update, context: "BotContext") -> States:
     query = update.callback_query
-    if query is None:
+    chat = update.effective_chat
+    if chat is None or query is None:
         return States.UNFOLLOW_NODE_OPERATOR
     await query.answer()
 
-    text, reply_markup = await _build_unfollow_prompt(context)
+    text, reply_markup = await _build_unfollow_prompt(context, chat.id)
     await _edit_message_text(query, text=text, reply_markup=reply_markup)
     return States.UNFOLLOW_NODE_OPERATOR
 
@@ -557,19 +541,9 @@ async def unfollow_node_operator_message(update: Update, context: "BotContext") 
         )
         return States.UNFOLLOW_NODE_OPERATOR
 
-    chat_storage = context.chat_storage()
     node_operator_ids = _parse_node_operator_ids(message.text)
-    followed_ids = chat_storage.node_operators.ids()
-    missing_ids = [
-        node_operator_id
-        for node_operator_id in node_operator_ids
-        if not node_operator_id.isdecimal() or node_operator_id not in followed_ids
-    ]
-
+    missing_ids = await context.runtime.subscriptions.unfollow(message.chat_id, node_operator_ids)
     if node_operator_ids and not missing_ids:
-        for node_operator_id in node_operator_ids:
-            chat_storage.node_operators.unfollow(node_operator_id)
-            context.bot_storage.node_operator_chats.unsubscribe(node_operator_id, message.chat_id)
         unfollowed_text = (
             texts.NODE_OPERATOR_UNFOLLOWED.format(node_operator_ids[0])
             if len(node_operator_ids) == 1
@@ -595,12 +569,13 @@ async def unfollow_node_operator_message(update: Update, context: "BotContext") 
 
 async def unfollow_node_operator_page(update: Update, context: "BotContext") -> States:
     query = update.callback_query
-    if query is None or query.data is None:
+    chat = update.effective_chat
+    if chat is None or query is None or query.data is None:
         return States.UNFOLLOW_NODE_OPERATOR
     await query.answer()
 
     page = int(query.data.removeprefix(UNFOLLOW_OPERATOR_PAGE_PREFIX))
-    text, reply_markup = await _build_unfollow_prompt(context, page)
+    text, reply_markup = await _build_unfollow_prompt(context, chat.id, page)
     await _edit_message_text(query, text=text, reply_markup=reply_markup)
     return States.UNFOLLOW_NODE_OPERATOR
 
@@ -614,9 +589,8 @@ async def unfollow_node_operator_button(update: Update, context: "BotContext") -
 
     texts = context.runtime.module_adapter.texts
     node_operator_id = normalise_node_operator_id(query.data.removeprefix(UNFOLLOW_OPERATOR_PREFIX))
-    chat_storage = context.chat_storage()
-    if chat_storage.node_operators.unfollow(node_operator_id):
-        context.bot_storage.node_operator_chats.unsubscribe(node_operator_id, effective_chat.id)
+    missing = await context.runtime.subscriptions.unfollow(effective_chat.id, [node_operator_id])
+    if not missing:
         text = texts.NODE_OPERATOR_UNFOLLOWED.format(node_operator_id)
     else:
         text = texts.NODE_OPERATOR_CANT_UNFOLLOW

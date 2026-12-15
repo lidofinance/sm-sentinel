@@ -185,24 +185,21 @@ The old schema stored only opt-outs, so a source previously switched back on has
 row. Such sources inherit the module default on upgrade. On CM, tap the source in
 **Alertmanager alerts** to resume delivery. Subsequent choices of either state survive restarts.
 
-Pending messages survive restarts and cancellation;
-subscriptions are rechecked before sending. Sending relies on PTB and the shared
-`AIORateLimiter(max_retries=5)`, which retries `RetryAfter` and can pause all bot sends.
-Sentinel adds no delivery retries: a final Telegram error is logged, counted as `failed`,
-and removed from the outbox. The message may remain undelivered. Other delivery worker errors,
-such as a temporarily unavailable database, are logged and retried with a backoff of up to
-60 seconds; they do not stop the bot or chain monitoring. A crash after Telegram
-accepts a message but before its acknowledgement is stored can produce a duplicate.
-Keep the persistence directory mounted, and run one bot process per directory. The shared
-database identity binds all persisted state, including the outbox, to the instance's chain
-and module. Telegram chat migration moves subscriptions, Alertmanager preferences, and pending deliveries,
-whether discovered through a migration update or `ChatMigrated` during sending.
-Queue ordering is preserved; a result from an in-flight send to the old chat cannot delete
-a delivery already moved to the new chat.
-The shared `chat_migrations` journal commits the old/new chat IDs in the same transaction as
-moving the queue. Startup replays this journal against loaded pickle subscriptions before
-polling or delivery starts, so a crash before the next pickle flush does not discard the queue.
-Journal entries are retained to support recovery from an older pickle snapshot.
+Pending messages survive restarts and cancellation. The worker rechecks membership,
+subscriptions and source preferences in the same SQLite snapshot before sending. PTB's
+shared `AIORateLimiter(max_retries=5)` handles `RetryAfter` and may pause all bot sends.
+Sentinel logs a final Telegram error, counts it as `failed` and removes the delivery.
+Other worker errors, such as a temporarily unavailable database, are retried with a backoff
+of up to 60 seconds. A crash after Telegram acceptance and before local acknowledgement
+can produce a duplicate.
+
+Keep the storage directory mounted and run one bot process per directory. The database
+is bound to the chain, module and numeric Telegram bot ID. A group upgrade, detected by
+an update or a `ChatMigrated` response, moves subscriptions, explicit settings and pending
+deliveries in one transaction. The new chat's preference wins on conflicts. Queue IDs and
+order stay intact. The worker acknowledges by delivery ID and chat ID so an in-flight
+result for the old chat cannot delete a moved delivery. The `chat_migrations` table
+redirects late callbacks to the current ID.
 
 The request limit is 1 MiB and 1000 alerts. There are at most 120 authenticated requests per
 publisher per rolling minute, 4 in-flight requests per publisher, and 16 in-flight requests
@@ -245,14 +242,13 @@ PTB returns, while the existing
 ## Shared SQLite storage
 
 `BotRuntime.database` owns the SQLAlchemy async engine for `sentinel.sqlite3`, SQLite settings,
-and chain/module runtime identity. Startup checks existing database ownership before running
-Alembic. Schema upgrades and initial identity binding share one transaction, including when
-the webhook receiver is disabled. Repositories receive a session and use namespaced tables.
-Alertmanager uses `alertmanager_requests` and `alertmanager_deliveries` for its outbox, and
-`alertmanager_preferences` for explicit on/off settings keyed by Telegram chat ID and source ID.
-A repository that stores Telegram chat IDs
-subclasses `ChatScopedRepository` and is registered with `ChatMigrationService` in bootstrap,
-so chat migrations move its rows in the same transaction as the journal entry.
+and installation identity. [Revision 0004](storage-plan.md) imports legacy Telegram state
+on the first upgrade. Startup checks ownership
+before running Alembic. Upgrades and initial binding share one transaction even when the
+webhook receiver is disabled. Alertmanager uses `alertmanager_requests` and
+`alertmanager_deliveries` for the outbox and `alertmanager_preferences` for explicit
+settings. Resolve chat IDs inside the transaction. Include any new chat-scoped rows in
+`sentinel.app.chats.migrate_chat`.
 Stopping the webhook listener does not close the application database.
 
 Use `async with database.transaction() as session` and pass the same session to participating
@@ -270,8 +266,8 @@ or edit a revision after release. Generate a revision with
 `uv run alembic revision --autogenerate -m "describe schema change"`, review it, and test both
 upgrade and rollback behavior. Initialize a new database by starting Sentinel: it validates the
 RPC identity and binds that identity atomically with the initial schema. The Alembic CLI only
-operates on an already-bound database; it rejects an uninitialized database before changing
-its schema. Offline SQL generation does not initialize or bind a database.
+operates on an already-bound database. Revision 0004 requires the verified bot ID from
+Sentinel startup. Standalone CLI upgrades and offline SQL generation stop at this revision.
 The CLI defaults to `.storage/sentinel.sqlite3`; for another
 path, supply an Alembic config with the corresponding `sqlalchemy.url`. Runtime startup uses
 `FILESTORAGE_PATH` and does not depend on the CLI config. SQLite table alterations use Alembic
@@ -279,14 +275,12 @@ batch migrations. The unreleased pre-Alembic prototype schema is not a supported
 The Docker image includes the CLI config; `docker compose exec csm-sentinel alembic current`
 reports the revision of the default database. Normal startup applies migrations automatically.
 
-Subscriptions, chain checkpoints, aggregation windows, and digests still use
-`persistence.pkl`. Moving them into explicit SQLite tables, migrating existing data,
-and committing chain notifications with checkpoints are a separate change. This foundation
-does not yet make those writes atomic with the outbox. Event, aggregation-window, and runtime-identity
-records are validated with Pydantic before conversion into the existing domain dataclasses. Environment configuration
-uses one Pydantic `Config` throughout the application, with an `ExplorerLinks` dataclass for
-building explorer URLs. Discovered `ContractAddresses` are passed separately to the module
-adapter; they are not settings. The OS-environment loader is explicit and does not use
-`pydantic-settings`.
+Chain checkpoints and buffers share the same database. The chain notification queue
+and admin previews remain in memory. See [runtime behavior](storage-plan.md#runtime-behavior)
+for delivery and restart boundaries.
+
+Environment configuration uses a Pydantic `Config` and an `ExplorerLinks` dataclass.
+The loader reads the environment explicitly. The module adapter receives discovered
+`ContractAddresses` separately.
 
 [Back to README](../README.md#external-operator-alerts-alertmanager)

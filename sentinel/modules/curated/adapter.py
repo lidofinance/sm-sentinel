@@ -1,3 +1,4 @@
+from collections.abc import Mapping
 import logging
 from dataclasses import dataclass
 from typing import ClassVar
@@ -11,6 +12,7 @@ from sentinel.app.contracts import (
     CuratedContractAddresses,
 )
 from sentinel.chain import SharedChainConnection
+from sentinel.models import Event, EventHandler
 from sentinel.module_types import ModuleType
 from sentinel.modules.base import BaseModuleAdapter, EventSource, NodeOperatorOption
 from sentinel.modules.curated.texts import CuratedTexts
@@ -31,76 +33,6 @@ class CuratedModuleContracts:
     lido_locator: object
     staking_router: object
     vebo: object
-
-
-CURATED_EVENTS = frozenset(
-    {
-        # CuratedModule
-        "DepositedSigningKeysCountChanged",
-        "TotalSigningKeysCountChanged",
-        "VettedSigningKeysCountDecreased",
-        "KeyRemovalChargeApplied",
-        "KeyAllocatedBalanceChanged",
-        "TargetValidatorsCountChanged",
-        "NodeOperatorManagerAddressChangeProposed",
-        "NodeOperatorManagerAddressChanged",
-        "NodeOperatorRewardAddressChangeProposed",
-        "NodeOperatorRewardAddressChanged",
-        "GeneralDelayedPenaltyReported",
-        "GeneralDelayedPenaltySettled",
-        "GeneralDelayedPenaltyCancelled",
-        "GeneralDelayedPenaltyCompensated",
-        "ValidatorSlashingReported",
-        "ValidatorWithdrawn",
-        "TopUpAllocationEnabled",
-        "TopUpAllocationDisabled",
-        # TODO: Remove the temporary release notification after the CMv2 launch.
-        "Resumed",
-        # CSAccounting
-        "BondCurveSet",
-        "CustomRewardsClaimerSet",
-        "FeeSplitsSet",
-        "BondDebtIncreased",
-        "BondDebtCovered",
-        "BondDepositedETH",
-        "BondDepositedStETH",
-        "BondDepositedWstETH",
-        "BondClaimedUnstETH",
-        "BondClaimedStETH",
-        "BondClaimedWstETH",
-        "BondBurned",
-        "BondCharged",
-        "BondLockChanged",
-        "BondLockRemoved",
-        "BondLockCompensated",
-        "BondLockPeriodChanged",
-        # CSExitPenalties
-        "ValidatorExitDelayProcessed",
-        "TriggeredExitFeeRecorded",
-        "StrikesPenaltyProcessed",
-        # CSFeeDistributor
-        "DistributionLogUpdated",
-        # ValidatorsExitBusOracle
-        "ValidatorExitRequest",
-        # MetaRegistry
-        "NodeOperatorEffectiveWeightChanged",
-        "OperatorGroupCreated",
-        "OperatorGroupUpdated",
-        "OperatorGroupCleared",
-        "BondCurveWeightSet",
-        "OperatorMetadataSet",
-    }
-)
-
-CURATED_FEE_DISTRIBUTOR_EVENTS = DISTRIBUTION_REPORT_EVENTS
-CURATED_VEBO_EVENTS = frozenset({"ValidatorExitRequest"})
-CURATED_SIDE_EFFECT_EVENTS = frozenset({"NodeOperatorAdded", "OperatorMetadataSet"})
-CURATED_TEMPORARILY_DISABLED_NOTIFIABLE_EVENTS = frozenset(
-    {
-        # TODO: re-enable after KeyAllocatedBalanceChanged notifications are batched.
-        "KeyAllocatedBalanceChanged",
-    }
-)
 
 
 class CuratedModuleAdapter(BaseModuleAdapter):
@@ -130,6 +62,7 @@ class CuratedModuleAdapter(BaseModuleAdapter):
         self.curated_addresses = addresses
         self.curated_contract_abis = contract_abis
         self._node_operator_names: dict[int, str | None] = {}
+        self._metadata_positions: dict[int, tuple[int, int]] = {}
 
     @staticmethod
     def contract_abis_for(addresses: ContractAddresses) -> CuratedContractABIs:
@@ -185,81 +118,53 @@ class CuratedModuleAdapter(BaseModuleAdapter):
             ),
         )
 
-    def catalog_events(self) -> set[str]:
-        return set(CURATED_EVENTS - CURATED_TEMPORARILY_DISABLED_NOTIFIABLE_EVENTS)
+    @property
+    def event_handlers(self) -> Mapping[str, EventHandler]:
+        from sentinel.modules.curated.events import CURATED_EVENTS_TO_FOLLOW
 
-    def notifiable_events(self) -> set[str]:
-        return set(CURATED_EVENTS - CURATED_TEMPORARILY_DISABLED_NOTIFIABLE_EVENTS)
+        return CURATED_EVENTS_TO_FOLLOW
 
-    def side_effect_events(self) -> set[str]:
-        return set(CURATED_SIDE_EFFECT_EVENTS)
+    async def _load_operator_names(self, block: int, count: int) -> None:
+        names: dict[int, str | None] = {}
+        for operator_id in range(count):
+            try:
+                metadata = await self.contracts.meta_registry.functions.getOperatorMetadata(
+                    operator_id
+                ).call(block_identifier=block)
+                names[operator_id] = read_field(metadata, "name", 0) or None
+            except Exception:
+                logger.warning(
+                    "Failed to fetch Curated node operator metadata",
+                    extra={"node_operator_id": operator_id, "block": block},
+                    exc_info=True,
+                )
+        self._node_operator_names = names
+        self._metadata_positions.clear()
 
-    async def node_operator_label(self, operator_id: int) -> str:
-        if operator_id not in self._node_operator_names:
-            async with self.chain:
-                await self._cache_node_operator_name(operator_id)
-        return self._format_node_operator_label(
-            operator_id, self.cached_node_operator_name(operator_id)
+    async def update_operator_metadata(self, event: Event) -> None:
+        if (
+            not self._after_snapshot(event)
+            or event.address.lower() != self.curated_addresses.meta_registry.lower()
+        ):
+            return
+        operator_id = int(event.args["nodeOperatorId"])
+        # A reconnect can replay part of a range that already updated the menu.
+        position = (event.block, event.log_index)
+        if position <= self._metadata_positions.get(operator_id, (-1, -1)):
+            return
+        self._node_operator_names[operator_id] = (
+            read_field(event.args["metadata"], "name", 0) or None
         )
+        self._metadata_positions[operator_id] = position
 
-    def cached_node_operator_name(self, operator_id: int) -> str | None:
+    def node_operator_name(self, operator_id: int) -> str | None:
         return self._node_operator_names.get(operator_id)
 
-    async def node_operator_options(self) -> tuple[NodeOperatorOption, ...]:
-        if self._node_operators_count_cache is None:
-            async with self.chain:
-                self._node_operators_count_cache = await self._fetch_node_operators_count()
-
-        missing_label_ids = [
-            node_operator_id
-            for node_operator_id in range(self._node_operators_count_cache)
-            if node_operator_id not in self._node_operator_names
-        ]
-        if missing_label_ids:
-            async with self.chain:
-                for node_operator_id in missing_label_ids:
-                    await self._cache_node_operator_name(node_operator_id)
-
+    def node_operator_options(self) -> tuple[NodeOperatorOption, ...]:
         return tuple(
-            NodeOperatorOption(
-                id=node_operator_id,
-                label=self._format_node_operator_label(
-                    node_operator_id, self.cached_node_operator_name(node_operator_id)
-                ),
-            )
-            for node_operator_id in range(self._node_operators_count_cache)
+            NodeOperatorOption(id=operator_id, label=self.node_operator_label(operator_id))
+            for operator_id in range(self._operator_count)
         )
-
-    async def warm_up(self) -> None:
-        logger.info("Prefetching Curated node operator labels into cache")
-        await self.node_operator_options()
-
-    def remember_node_operator_label(self, operator_id: int, name: str | None) -> None:
-        self._node_operator_names[operator_id] = name
-
-    async def _cache_node_operator_name(self, operator_id: int) -> None:
-        if operator_id in self._node_operator_names:
-            return
-
-        try:
-            metadata = await self.contracts.meta_registry.functions.getOperatorMetadata(
-                operator_id
-            ).call()
-        except Exception:
-            logger.warning(
-                "Failed to fetch Curated node operator metadata",
-                extra={"node_operator_id": operator_id},
-                exc_info=True,
-            )
-            return
-
-        self.remember_node_operator_label(operator_id, read_field(metadata, "name", 0) or None)
-
-    @staticmethod
-    def _format_node_operator_label(operator_id: int, name: str | None) -> str:
-        if not name:
-            return f"#{operator_id}"
-        return f"#{operator_id} - {name}"
 
     def event_sources(self) -> tuple[EventSource, ...]:
         return (
@@ -269,14 +174,9 @@ class CuratedModuleAdapter(BaseModuleAdapter):
             EventSource(
                 "fee_distributor",
                 self.addresses.fee_distributor,
-                CURATED_FEE_DISTRIBUTOR_EVENTS,
+                DISTRIBUTION_REPORT_EVENTS,
             ),
-            EventSource(
-                "vebo",
-                self.addresses.vebo,
-                CURATED_VEBO_EVENTS,
-                self.staking_module_id_matches,
-            ),
+            EventSource("vebo", self.addresses.vebo, frozenset({"ValidatorExitRequest"})),
             EventSource(
                 "meta_registry",
                 self.curated_addresses.meta_registry,
@@ -309,10 +209,9 @@ class CuratedModuleAdapter(BaseModuleAdapter):
             TopUpAllocationAggregator,
             node_operator_aggregators_from_event_handlers,
         )
-        from sentinel.modules.curated.events import CURATED_EVENTS_TO_FOLLOW
 
         return (
-            *node_operator_aggregators_from_event_handlers(CURATED_EVENTS_TO_FOLLOW),
+            *node_operator_aggregators_from_event_handlers(self.event_handlers),
             DistributionReportAggregator(),
             OperatorGroupChangeAggregator(),
             GlobalEventAggregator(
