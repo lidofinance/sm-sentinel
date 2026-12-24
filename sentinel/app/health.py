@@ -11,6 +11,7 @@ from typing import Callable
 from prometheus_client import CONTENT_TYPE_LATEST, generate_latest
 
 from sentinel.app.build_info import load_build_info
+from sentinel.app.logging import REDACTOR
 
 logger = logging.getLogger(__name__)
 
@@ -122,7 +123,7 @@ class HealthState:
             self._last_heartbeat_at = now
 
     def mark_warmup_failed(self, exc: BaseException | str) -> None:
-        message = str(exc)
+        message = REDACTOR.redact(str(exc))
         now = self._clock()
         with self._lock:
             self._warmup_started = True
@@ -143,7 +144,7 @@ class HealthState:
             self._alertmanager_ready = False
 
     def mark_fatal_error(self, exc: BaseException | str) -> None:
-        message = str(exc)
+        message = REDACTOR.redact(str(exc))
         with self._lock:
             self._fatal_error = message or exc.__class__.__name__
 
