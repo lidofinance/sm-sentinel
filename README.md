@@ -140,7 +140,7 @@ By default Sentinel resumes at the block after the last committed checkpoint. A 
 instance starts at the head and commits the preceding block before marking startup complete.
 
 `BLOCK_BATCH_SIZE` controls how many blocks are fetched per RPC request when processing historical events.
-The default value is `10000`.
+The default value is `5000`, which fits the default `--rpc-max-logs-range` of Besu.
 
 `PROCESS_BLOCKS_REQUESTS_PER_SECOND` caps how many historical RPC requests `process_blocks_from`
 issues per second when backfilling. Leave unset to disable throttling.

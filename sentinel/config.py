@@ -94,7 +94,7 @@ class Config(BaseModel):
     module_address: str = Field(min_length=1)
     explorers: ExplorerLinks = Field(default_factory=lambda: ExplorerLinks(None, None))
     module_ui_url: str | None = None
-    block_batch_size: int = 10_000
+    block_batch_size: int = 5_000
     process_blocks_requests_per_second: float | None = Field(
         default=None, gt=0, allow_inf_nan=False
     )
