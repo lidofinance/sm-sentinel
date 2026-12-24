@@ -1,5 +1,6 @@
 import asyncio
 import logging
+import sys
 
 from sentinel.app.bootstrap import create_runtime, run
 from sentinel.app.logging import configure_logging
@@ -27,4 +28,9 @@ async def main() -> None:
 
 
 if __name__ == "__main__":
-    asyncio.run(main())
+    try:
+        asyncio.run(main())
+    except Exception:
+        # Python prints an uncaught traceback as is, including RPC URLs and the bot token.
+        logger.exception("Sentinel stopped")
+        sys.exit(1)

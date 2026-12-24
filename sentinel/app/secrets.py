@@ -31,8 +31,11 @@ def load_environment_files() -> SecretBundle | None:
     if secret_path is None:
         return None
 
+    # Read the version first: if the file is replaced in between, the rotation job sees a newer
+    # version and restarts instead of running on old secrets under the new version.
+    bundle = SecretBundle(secret_path, read_secret_version(secret_path))
     load_dotenv(secret_path, override=True)
-    return SecretBundle(secret_path, read_secret_version(secret_path))
+    return bundle
 
 
 def read_secret_version(path: Path) -> int:

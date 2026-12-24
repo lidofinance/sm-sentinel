@@ -5,6 +5,7 @@ from unittest.mock import patch
 
 import pytest
 
+from sentinel.app import secrets as secrets_module
 from sentinel.app.secrets import (
     SecretBundle,
     load_environment_files,
@@ -141,3 +142,31 @@ def test_named_publisher_keys_are_loaded_from_secret_bundle_on_restart(tmp_path:
         authenticator = AlertmanagerAuthenticator(restarted.alertmanager_webhook_sources)
         assert authenticator.authenticate(f"Bearer {old_key}") is None
         assert authenticator.authenticate(f"Bearer {new_key}") == "evm"
+
+
+def test_bundle_replaced_during_startup_keeps_the_older_version(tmp_path: Path, monkeypatch):
+    bundle_path = tmp_path / "secrets.env"
+    bundle_path.write_text("SECRET_VERSION=1\nTOKEN=old\n")
+    replaced = False
+
+    def replace_after(read):
+        def wrapper(*args, **kwargs):
+            nonlocal replaced
+            result = read(*args, **kwargs)
+            if args[0] == bundle_path and not replaced:
+                replaced = True
+                bundle_path.write_text("SECRET_VERSION=2\nTOKEN=new\n")
+            return result
+
+        return wrapper
+
+    # Whichever read comes first, the file changes right after it.
+    monkeypatch.setattr(secrets_module, "load_dotenv", replace_after(secrets_module.load_dotenv))
+    monkeypatch.setattr(
+        secrets_module, "dotenv_values", replace_after(secrets_module.dotenv_values)
+    )
+    with patch.dict(os.environ, {"SECRETS_FILE_PATH": str(bundle_path)}, clear=True):
+        bundle = load_environment_files()
+
+    # The rotation job restarts only when the file has another version than the loaded bundle.
+    assert bundle == SecretBundle(bundle_path, 1)
