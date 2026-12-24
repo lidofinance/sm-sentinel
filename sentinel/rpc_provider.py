@@ -781,6 +781,10 @@ class FallbackSubscriptionProvider(WebSocketProvider, FallbackConnectionBase):
         *,
         method: RPCEndpoint,
     ) -> T:
+        if self.connection_generation and not await self.is_connected():
+            # The node forgets earlier eth_subscribe calls with the connection. Reconnecting here
+            # would leave their contracts silent, so let the supervisor subscribe from scratch.
+            raise RpcSubscriptionReconnectRequired.listener_stopped()
         await self.connect()
         endpoint = self.active_endpoint
         assert endpoint is not None
