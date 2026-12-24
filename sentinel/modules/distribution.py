@@ -1,3 +1,4 @@
+import logging
 from http import HTTPStatus
 
 from collections.abc import Awaitable, Callable
@@ -8,6 +9,11 @@ import aiohttp
 from sentinel.app.build_info import application_user_agent
 from sentinel.metrics import DEFAULT_METRICS, HttpMetricsMiddleware
 from sentinel.models import EventNotification
+
+logger = logging.getLogger(__name__)
+
+# ipfs.io and dweb.link reject backend clients with HTTP 429. Later gateways are fallbacks.
+IPFS_GATEWAYS = ("https://ipfs.filebase.io", "https://gateway.pinata.cloud")
 
 DistributionLogPayload = dict | list
 DistributionLogFetcher = Callable[[str], Awaitable[DistributionLogPayload]]
@@ -28,17 +34,21 @@ def distribution_report_rewards(event: EventNotification) -> int:
 
 
 async def default_distribution_log_fetcher(log_cid: str):
-    ipfs_url = f"https://ipfs.io/ipfs/{log_cid}"
     timeout = aiohttp.ClientTimeout(total=30)
     async with aiohttp.ClientSession(
         timeout=timeout,
         headers={"User-Agent": application_user_agent()},
         middlewares=(HttpMetricsMiddleware(DEFAULT_METRICS.http),),
     ) as session:
-        async with session.get(ipfs_url) as response:
-            if response.status != HTTPStatus.OK:
-                raise aiohttp.ClientError(f"HTTP {response.status} when fetching {ipfs_url}")
-            return await response.json()
+        for gateway in IPFS_GATEWAYS:
+            try:
+                async with session.get(f"{gateway}/ipfs/{log_cid}") as response:
+                    if response.status != HTTPStatus.OK:
+                        raise aiohttp.ClientError(f"HTTP {response.status}")
+                    return await response.json()
+            except (aiohttp.ClientError, TimeoutError, ValueError) as exc:
+                logger.warning("IPFS gateway %s failed for %s: %r", gateway, log_cid, exc)
+    raise aiohttp.ClientError(f"No IPFS gateway returned {log_cid}")
 
 
 def validator_sort_key(validator_id: str) -> tuple[int, int | str]:
