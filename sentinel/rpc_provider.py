@@ -233,6 +233,18 @@ async def _invoke_rpc_operation(
         ) from None
 
 
+async def _disconnect_transport(disconnect: Callable[[], Awaitable[None]]) -> None:
+    """Close the socket even when web3's disconnect() re-raises a failed listener.
+
+    web3 detaches the listener first, so a second call reaches the socket and response caches.
+    """
+    try:
+        await disconnect()
+    except Exception:
+        await disconnect()
+        raise
+
+
 @dataclass(slots=True)
 class _EndpointState:
     cooldown_until: float = 0.0
@@ -668,7 +680,7 @@ class FallbackRequestProvider(AsyncJSONBaseProvider, FallbackConnectionBase):
         transport = self._active_transport
         self._active_transport = None
         if transport is not None:
-            await transport.disconnect()
+            await _disconnect_transport(transport.disconnect)
 
     @staticmethod
     async def _read_chain_id_from_w3(transport_w3: AsyncWeb3) -> int:
@@ -850,7 +862,7 @@ class FallbackSubscriptionProvider(WebSocketProvider, FallbackConnectionBase):
 
     async def _close_endpoint(self) -> None:
         try:
-            await super().disconnect()
+            await _disconnect_transport(super().disconnect)
         finally:
             self._listener_endpoint = None
 
