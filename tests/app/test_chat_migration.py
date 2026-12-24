@@ -9,7 +9,7 @@ from sentinel.app import chats
 from sentinel.app.alertmanager_storage import AlertmanagerOutbox
 from sentinel.app.chats import AlertmanagerPreferences, ChatMigrationConflict
 from sentinel.app.context import BotContext
-from sentinel.app.database_models import AlertmanagerDeliveryRow, ChatMigrationRow
+from sentinel.app.database_models import AlertmanagerDeliveryRow, ChatMigrationRow, ChatRow
 from sentinel.handlers.tracking import chat_migration
 from sentinel.metrics.alertmanager import AlertmanagerMetrics
 from sentinel.services.alertmanager import AlertmanagerDeliveryService
@@ -253,3 +253,19 @@ async def test_old_follow_after_new_group_departure_does_not_resume_delivery(sub
     assert await subscriptions.targets() == set()
     await subscriptions.membership(-20, "supergroup", True)
     assert await subscriptions.targets() == {-20}
+
+
+@pytest.mark.parametrize(
+    ("kind", "recipients"),
+    [(None, {-20}), ("group", set())],
+    ids=["imported-with-unknown-membership", "known-departure"],
+)
+async def test_migration_into_existing_inactive_chat(database, subscriptions, kind, recipients):
+    async with database.transaction() as session:
+        session.add(ChatRow(chat_id=-20, kind=kind, active=False))
+    await subscriptions.follow(-10, "group", ["1"])
+
+    await subscriptions.migrate_chat(-10, -20)
+
+    assert await subscriptions.following(-20) == {"1"}
+    assert await subscriptions.targets(["1"]) == recipients

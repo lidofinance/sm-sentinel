@@ -270,7 +270,8 @@ def read_legacy(path: Path, identity: RuntimeIdentity) -> LegacyState:
     ):
         raise RuntimeIdentityMismatch("Pickle belongs to another runtime")
     state = LegacyState()
-    if bot.get("block") is not None:
+    # PTB state stored 0 before the first checkpoint; SQLite would replay the chain from block 1.
+    if bot.get("block") not in (None, 0):
         try:
             state.block = normalize_block_number(bot["block"])
             if state.block < 0:
