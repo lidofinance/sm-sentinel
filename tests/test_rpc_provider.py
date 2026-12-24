@@ -1,8 +1,10 @@
 import asyncio
+import json
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
 import pytest
+from websockets.asyncio.server import serve
 from web3.exceptions import (
     BlockNotFound,
     ContractLogicError,
@@ -820,3 +822,53 @@ async def test_stale_connection_success_keeps_newer_endpoint_cooldown(monkeypatc
     await subscription.connect()
 
     assert subscription_attempts == [fallback.index]
+
+
+async def test_stray_error_frame_does_not_poison_the_next_connection():
+    connections = []
+
+    async def node(connection):
+        """Send one error frame that answers no request, then behave normally."""
+        connections.append(connection)
+        if len(connections) == 1:
+            await connection.send(
+                '{"jsonrpc": "2.0", "id": null, "error": {"code": -32000, "message": "stray"}}'
+            )
+        async for frame in connection:
+            request = json.loads(frame)
+            await connection.send(
+                json.dumps({"jsonrpc": "2.0", "id": request["id"], "result": "0x7b"})
+            )
+
+    async with serve(node, "127.0.0.1", 0, close_timeout=0.1) as server:
+        port = server.sockets[0].getsockname()[1]
+        provider = _request_provider(RpcEndpointPool((f"ws://127.0.0.1:{port}",)), role="reads")
+        w3 = FallbackAsyncWeb3(provider)
+        try:
+            with pytest.raises(RpcRequestRejectedByAllProviders):
+                await w3.eth.get_block_number()
+
+            assert await w3.eth.get_block_number() == 123
+            await asyncio.wait_for(connections[0].wait_closed(), timeout=1)
+        finally:
+            await provider.disconnect()
+
+
+async def test_failed_subscription_listener_does_not_leak_its_socket():
+    connections = []
+
+    async def node(connection):
+        connections.append(connection)
+        await connection.send("not json")
+        await connection.wait_closed()
+
+    async with serve(node, "127.0.0.1", 0, close_timeout=0.1) as server:
+        port = server.sockets[0].getsockname()[1]
+        provider = _provider(RpcEndpointPool((f"ws://127.0.0.1:{port}",)), role="subscription")
+        await provider.connect()
+        await asyncio.wait({provider._message_listener_task})  # noqa: SLF001
+
+        with pytest.raises(RpcSubscriptionReconnectRequired):
+            await provider.disconnect()
+
+        await asyncio.wait_for(connections[0].wait_closed(), timeout=1)

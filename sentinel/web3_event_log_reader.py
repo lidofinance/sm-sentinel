@@ -1,7 +1,6 @@
 import asyncio
 import logging
 from collections.abc import Awaitable, Callable, Iterator
-from contextlib import suppress
 from typing import Any, TypeVar, cast
 
 from web3 import AsyncWeb3
@@ -80,10 +79,10 @@ class Web3EventLogReader:
 
             return False, await operation_task
         finally:
-            if not stop_task.done():
-                stop_task.cancel()
-                with suppress(asyncio.CancelledError):
-                    await stop_task
+            # A cancelled replay must not leave its RPC call holding the provider's connect lock.
+            for task in (operation_task, stop_task):
+                task.cancel()
+            await asyncio.gather(operation_task, stop_task, return_exceptions=True)
 
     async def fetch_events(
         self,
