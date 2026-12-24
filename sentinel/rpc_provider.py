@@ -10,8 +10,12 @@ from json import JSONDecodeError
 from typing import Any, Callable, TypeVar, cast
 from urllib.parse import urlsplit
 
+from eth_abi.codec import ABICodec
+from eth_abi.decoding import StringDecoder
+from eth_abi.registry import BaseEquals
 from eth_typing import URI
 from web3 import AsyncWeb3, WebSocketProvider
+from web3._utils.abi import build_strict_registry
 from web3.exceptions import (
     BadResponseFormat,
     BlockNotFound,
@@ -913,5 +917,23 @@ class FallbackRequestManager(RequestManager):
         )
 
 
+class _EscapingStringDecoder(StringDecoder):
+    """Solidity does not validate UTF-8, so a contract can emit a string that is not text."""
+
+    def __init__(self) -> None:
+        super().__init__(handle_string_errors="backslashreplace")
+
+
+def _build_codec() -> ABICodec:
+    registry = build_strict_registry()
+    registry.unregister_decoder("string")
+    registry.register_decoder(BaseEquals("string"), _EscapingStringDecoder, label="string")
+    return ABICodec(registry)
+
+
 class FallbackAsyncWeb3(AsyncWeb3):
     RequestManager = FallbackRequestManager
+
+    def __init__(self, *args: Any, **kwargs: Any) -> None:
+        super().__init__(*args, **kwargs)
+        self.codec = _build_codec()
