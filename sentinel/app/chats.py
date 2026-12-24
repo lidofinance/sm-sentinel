@@ -158,7 +158,13 @@ class Subscriptions:
                 await session.execute(
                     insert(ChatRow)
                     .values(chat_id=target, kind="group", active=chat.active)
-                    .on_conflict_do_nothing()
+                    # A row without a kind has unknown membership (revision 0004 imports it as
+                    # inactive), so the old chat decides. A known departure stays inactive.
+                    .on_conflict_do_update(
+                        index_elements=[ChatRow.chat_id],
+                        set_={"kind": "group", "active": chat.active},
+                        where=ChatRow.kind.is_(None),
+                    )
                 )
                 await session.execute(
                     insert(SubscriptionRow)

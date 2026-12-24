@@ -264,7 +264,8 @@ async def test_corrupt_pickle_rolls_back_both_revisions_until_retry(tmp_path, pr
     await pre_upgrade.open(123)
     state = ChainState(pre_upgrade)
     await state.load()
-    assert state.processed_block == 0
+    # The legacy reader started at the head for a stored zero.
+    assert state.processed_block is None
     async with pre_upgrade.session() as session:
         assert await AlertmanagerPreferences(session).for_chat(-300) == {"evm": False}
         assert await AlertmanagerOutbox(session).has_receipt("evm", "one", now=1000)
