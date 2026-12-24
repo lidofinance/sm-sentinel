@@ -1,8 +1,10 @@
 import asyncio
+import json
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
 import pytest
+from websockets.asyncio.server import serve
 from web3.exceptions import (
     BlockNotFound,
     ContractLogicError,
@@ -12,6 +14,7 @@ from web3.exceptions import (
     TooManyRequests,
     Web3RPCError,
 )
+from web3.utils.subscriptions import LogsSubscription, NewHeadsSubscription
 
 from sentinel.app.build_info import application_user_agent
 from sentinel.rpc_provider import (
@@ -820,3 +823,43 @@ async def test_stale_connection_success_keeps_newer_endpoint_cooldown(monkeypatc
     await subscription.connect()
 
     assert subscription_attempts == [fallback.index]
+
+
+async def test_connection_lost_between_subscriptions_requires_new_runtime():
+    subscribed: list[list[str]] = []
+
+    async def node(connection):
+        """Drop the first connection right after its first eth_subscribe answer."""
+        topics: list[str] = []
+        subscribed.append(topics)
+        async for frame in connection:
+            request = json.loads(frame)
+            topics.append(request["params"][0])
+            await connection.send(
+                json.dumps({"jsonrpc": "2.0", "id": request["id"], "result": hex(len(topics))})
+            )
+            if len(subscribed) == 1:
+                return
+
+    async def handler(_context):
+        pass
+
+    async with serve(node, "127.0.0.1", 0) as server:
+        port = server.sockets[0].getsockname()[1]
+        provider = _provider(RpcEndpointPool((f"ws://127.0.0.1:{port}",)), role="subscription")
+        w3 = FallbackAsyncWeb3(provider)
+        await provider.connect()
+        try:
+            with pytest.raises(RpcSubscriptionReconnectRequired):
+                await w3.subscription_manager.subscribe(
+                    [
+                        LogsSubscription(address="0x" + "11" * 20, handler=handler),
+                        LogsSubscription(address="0x" + "22" * 20, handler=handler),
+                        NewHeadsSubscription(handler=handler),
+                    ]
+                )
+        finally:
+            await provider.disconnect()
+
+    # The remaining subscriptions must not continue on a second connection.
+    assert subscribed == [["logs"]]
