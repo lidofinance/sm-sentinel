@@ -554,7 +554,11 @@ class FallbackRequestProvider(AsyncJSONBaseProvider, FallbackConnectionBase):
             WebSocketProvider(
                 endpoint.uri,
                 max_connection_retries=max_connection_retries,
-                websocket_kwargs={"user_agent_header": application_user_agent()},
+                websocket_kwargs={
+                    "user_agent_header": application_user_agent(),
+                    # The default 1 MiB limit rejects valid eth_getLogs answers for busy ranges.
+                    "max_size": None,
+                },
             )
             for endpoint in pool.endpoints
         )

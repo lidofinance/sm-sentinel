@@ -1,8 +1,10 @@
 import asyncio
+import json
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
 import pytest
+from websockets.asyncio.server import serve
 from web3.exceptions import (
     BlockNotFound,
     ContractLogicError,
@@ -820,3 +822,34 @@ async def test_stale_connection_success_keeps_newer_endpoint_cooldown(monkeypatc
     await subscription.connect()
 
     assert subscription_attempts == [fallback.index]
+
+
+async def test_request_provider_accepts_log_answers_larger_than_one_mebibyte():
+    log = {
+        "address": "0x" + "11" * 20,
+        "topics": ["0x" + "22" * 32],
+        "data": "0x" + "33" * 1024 * 1024,
+        "blockNumber": "0x1",
+        "blockHash": "0x" + "44" * 32,
+        "transactionHash": "0x" + "55" * 32,
+        "transactionIndex": "0x0",
+        "logIndex": "0x0",
+        "removed": False,
+    }
+
+    async def node(connection):
+        async for frame in connection:
+            request = json.loads(frame)
+            await connection.send(
+                json.dumps({"jsonrpc": "2.0", "id": request["id"], "result": [log]})
+            )
+
+    async with serve(node, "127.0.0.1", 0) as server:
+        port = server.sockets[0].getsockname()[1]
+        provider = _request_provider(RpcEndpointPool((f"ws://127.0.0.1:{port}",)), role="backfill")
+        try:
+            logs = await FallbackAsyncWeb3(provider).eth.get_logs({"fromBlock": 1, "toBlock": 1})
+        finally:
+            await provider.disconnect()
+
+    assert len(logs[0]["data"]) == 1024 * 1024
