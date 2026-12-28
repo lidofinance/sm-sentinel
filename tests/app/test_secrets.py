@@ -77,6 +77,21 @@ def test_environment_file_paths_can_be_configured(tmp_path: Path) -> None:
         assert os.environ["TOKEN"] == "secret"
 
 
+def test_secret_bundle_path_can_come_from_the_application_file(tmp_path: Path) -> None:
+    environment = tmp_path / "app.env"
+    secrets = tmp_path / "secrets.env"
+    environment.write_text(f"TOKEN=old\nSECRETS_FILE_PATH={secrets}\n")
+
+    with patch.dict(os.environ, {"ENV_FILE_PATH": str(environment)}, clear=True):
+        with pytest.raises(RuntimeError, match="SECRETS_FILE_PATH does not point"):
+            load_environment_files()
+
+        secrets.write_text("SECRET_VERSION=2\nTOKEN=new\n")
+
+        assert load_environment_files() == SecretBundle(secrets, 2)
+        assert os.environ["TOKEN"] == "new"
+
+
 def test_secret_bundle_requires_version(tmp_path: Path) -> None:
     secrets = tmp_path / "secrets.env"
     secrets.write_text("TOKEN=secret\n")

@@ -19,15 +19,9 @@ class SecretBundle:
 def load_environment_files() -> SecretBundle | None:
     """Load the application and secret dotenv files with explicit precedence."""
 
-    env_path = _configured_path(ENV_FILE_PATH_KEY)
+    load_dotenv(_configured_path(ENV_FILE_PATH_KEY), override=False)
+    # The application file may itself set SECRETS_FILE_PATH.
     secret_path = _configured_path(SECRETS_FILE_PATH_KEY)
-    for key, path in (
-        (ENV_FILE_PATH_KEY, env_path),
-        (SECRETS_FILE_PATH_KEY, secret_path),
-    ):
-        if path is not None and not path.is_file():
-            raise RuntimeError(f"{key} does not point to a readable file: {path}")
-    load_dotenv(env_path, override=False)
     if secret_path is None:
         return None
 
@@ -42,7 +36,12 @@ def read_secret_version(path: Path) -> int:
 
 def _configured_path(key: str) -> Path | None:
     value = os.getenv(key)
-    return Path(value) if value else None
+    if not value:
+        return None
+    path = Path(value)
+    if not path.is_file():
+        raise RuntimeError(f"{key} does not point to a readable file: {path}")
+    return path
 
 
 def _parse_version(raw_version: str | None, path: Path) -> int:
