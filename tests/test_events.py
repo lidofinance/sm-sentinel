@@ -1902,6 +1902,72 @@ async def test_curated_operator_group_updated_notifies_unchanged_operators_on_gr
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("event_names", "expected_text"),
+    [
+        (("Created", "Cleared"), "Operator group cleared"),
+        (("Created", "Updated", "Cleared"), "Operator group cleared"),
+        (("Created", "Cleared", "Updated"), "Operator group created"),
+    ],
+)
+async def test_curated_group_created_and_cleared_in_one_block_is_announced(
+    event_names, expected_text
+):
+    from sentinel.models import Event
+    from sentinel.modules.curated.events import CuratedEventMessages
+    from sentinel.modules.aggregation import OperatorGroupChangeAggregator
+
+    _set_event_config()
+    meta_registry = _FakeMetaRegistry(
+        metadata_names={10: "Operator Ten", 11: "Operator Eleven"},
+        operator_weights_by_block={123: {10: 1, 11: 4}},
+    )
+    # The contract rejects a group ID that does not exist yet at the previous block.
+    meta_registry.call = _FakeCall(None, exc=ValueError("InvalidOperatorGroupId"))
+    adapter = _FakeCuratedAdapter(
+        contracts=SimpleNamespace(
+            module=object(),
+            accounting=object(),
+            parameters_registry=object(),
+            meta_registry=meta_registry,
+        ),
+    )
+    event_messages = CuratedEventMessages(adapter, distribution_log_fetcher=_FakeFetcher(result={}))
+    # Each creation or update replaces the only member, so the last one is current.
+    members = {"Created": 10, "Updated": 11}
+    events = [
+        Event(
+            event=f"OperatorGroup{name}",
+            args={"groupId": 7}
+            | (
+                {
+                    "groupInfo": {
+                        "name": "Group",
+                        "subNodeOperators": [{"nodeOperatorId": members[name], "share": 1}],
+                    }
+                }
+                if name in members
+                else {}
+            ),
+            block=123,
+            tx=HexBytes("0xdeadbeef"),
+            address="0x0000000000000000000000000000000000000000",
+            log_index=log_index,
+            transaction_index=0,
+        )
+        for log_index, name in enumerate(event_names)
+    ]
+
+    (notification,) = OperatorGroupChangeAggregator().aggregate(events)
+    plan = await event_messages.get_notification_plan(notification)
+
+    last_member = 11 if "Updated" in event_names else 10
+    assert plan is not None
+    assert _broadcast_operator_ids(plan) == {str(last_member)}
+    assert expected_text in (_broadcast(plan) or "")
+
+
+@pytest.mark.asyncio
 async def test_curated_operator_group_cleared_lists_all_affected_node_operators():
     from sentinel.models import Event
     from sentinel.modules.curated.events import CuratedEventMessages

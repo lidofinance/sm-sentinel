@@ -257,9 +257,8 @@ class OperatorGroupChangeAggregator(EventAggregator):
         if final_group_event is None:
             return None
 
-        if _contains_event(group_events, OPERATOR_GROUP_CLEARED):
-            event_name = OPERATOR_GROUP_UPDATED
-        elif _contains_event(group_events, OPERATOR_GROUP_CREATED):
+        # An update is compared with the previous block, where a group that starts here is unknown.
+        if group_events[0].event == OPERATOR_GROUP_CREATED:
             event_name = OPERATOR_GROUP_CREATED
         else:
             event_name = OPERATOR_GROUP_UPDATED
@@ -298,7 +297,3 @@ def _last_group_info_event(events: Iterable[Event]) -> Event | None:
         if event.event in {OPERATOR_GROUP_CREATED, OPERATOR_GROUP_UPDATED}:
             return event
     return None
-
-
-def _contains_event(events: Iterable[Event], event_name: str) -> bool:
-    return any(event.event == event_name for event in events)

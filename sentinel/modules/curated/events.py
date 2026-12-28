@@ -483,15 +483,25 @@ class CuratedEventMessages(BaseModule):
     @register_event("OperatorGroupCleared")
     async def operator_group_cleared(self, event: EventNotification):
         template = self._require_message_template(event.event)
-        previous_group = await self.meta_registry.functions.getOperatorGroup(
-            event.args["groupId"]
-        ).call(block_identifier=event.block - 1)
+        if event.source_events[0].event == "OperatorGroupCreated":
+            # The contract does not know this group at the previous block.
+            previous_group = next(
+                source_event.args["groupInfo"]
+                for source_event in reversed(event.source_events)
+                if "groupInfo" in source_event.args
+            )
+            previous_block = event.block
+        else:
+            previous_block = event.block - 1
+            previous_group = await self.meta_registry.functions.getOperatorGroup(
+                event.args["groupId"]
+            ).call(block_identifier=previous_block)
         operator_ids = _sub_node_operator_ids(previous_group)
         if not operator_ids:
             return None
         message = template(
             event.args["groupId"],
-            await self._sub_node_operator_labels(previous_group, event.block - 1),
+            await self._sub_node_operator_labels(previous_group, previous_block),
             group_name=_operator_group_name(previous_group),
         ) + await self.notification_footer(event)
         return NotificationPlan.broadcast_to_operators(message, operator_ids)
