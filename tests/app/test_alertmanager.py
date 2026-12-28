@@ -278,6 +278,15 @@ async def test_malformed_json_or_envelope_is_rejected(receiver, body):
     receiver.sender.assert_not_awaited()
 
 
+async def test_charset_does_not_select_the_body_decoder(receiver, payload):
+    response = await receiver.client.post(
+        "/webhooks/alertmanager",
+        data=json.dumps(payload).encode(),
+        headers={"Content-Type": "application/json; charset=utf-16"},
+    )
+    assert response.status == HTTPStatus.ACCEPTED
+
+
 async def test_body_size_limit_is_enforced(receiver):
     response = await receiver.client.post(
         "/webhooks/alertmanager",
@@ -529,7 +538,7 @@ async def test_slow_source_does_not_occupy_all_other_sources_connections(
     monkeypatch.setattr("sentinel.app.alertmanager.MAX_IN_FLIGHT_PER_SOURCE", 1)
     entered = asyncio.Event()
     release = asyncio.Event()
-    original = web.Request.json
+    original = web.Request.read
 
     async def slow(request):
         if request.headers.get("Authorization") == f"Bearer {KEY_EVM}":
@@ -537,7 +546,7 @@ async def test_slow_source_does_not_occupy_all_other_sources_connections(
             await release.wait()
         return await original(request)
 
-    monkeypatch.setattr(web.Request, "json", slow)
+    monkeypatch.setattr(web.Request, "read", slow)
     pending = asyncio.create_task(receiver.client.post("/webhooks/alertmanager", json=payload))
     try:
         await asyncio.wait_for(entered.wait(), timeout=2)

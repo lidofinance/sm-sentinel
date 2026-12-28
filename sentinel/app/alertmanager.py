@@ -160,7 +160,9 @@ class AlertmanagerWebhookServer:
             )
         try:
             async with asyncio.timeout(REQUEST_BODY_TIMEOUT_SECONDS):
-                payload = await request.json()
+                body = await request.read()
+            # request.json() would decode with any codec that the sender names in the charset.
+            payload = json.loads(body)
             canonical = json.dumps(
                 payload, sort_keys=True, separators=(",", ":"), ensure_ascii=False, allow_nan=False
             ).encode("utf-8")
